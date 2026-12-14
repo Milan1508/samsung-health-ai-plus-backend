@@ -1,0 +1,19 @@
+.PHONY: build-HealthApiFunction build-ZipImportFunction
+
+define BUILD_SHARED_LAMBDA
+	python -m pip install --no-cache-dir -r cloud/requirements-lambda.txt -t "$(ARTIFACTS_DIR)"
+	mkdir -p "$(ARTIFACTS_DIR)/cloud" "$(ARTIFACTS_DIR)/repository" "$(ARTIFACTS_DIR)/scripts" "$(ARTIFACTS_DIR)/mcp_server"
+	cp cloud/__init__.py "$(ARTIFACTS_DIR)/cloud/" 2>/dev/null || touch "$(ARTIFACTS_DIR)/cloud/__init__.py"
+	cp cloud/auth.py cloud/api_lambda.py cloud/zip_import_handler.py "$(ARTIFACTS_DIR)/cloud/"
+	cp repository/__init__.py repository/base.py repository/sqlite_repo.py repository/dynamodb_repo.py "$(ARTIFACTS_DIR)/repository/"
+	touch "$(ARTIFACTS_DIR)/scripts/__init__.py"
+	cp scripts/ingest_samsung_export.py "$(ARTIFACTS_DIR)/scripts/"
+	touch "$(ARTIFACTS_DIR)/mcp_server/__init__.py"
+	cp mcp_server/schemas.py "$(ARTIFACTS_DIR)/mcp_server/"
+endef
+
+build-HealthApiFunction:
+	$(BUILD_SHARED_LAMBDA)
+
+build-ZipImportFunction:
+	$(BUILD_SHARED_LAMBDA)
