@@ -10,6 +10,7 @@ Provides:
   6. Production FastAPI Server: python main.py --serve (or uvicorn main:app)
 """
 
+import os
 import sys
 import json
 import uuid
@@ -25,17 +26,20 @@ if str(PROJECT_ROOT) not in sys.path:
 from agent.graph import BiometricAgentGraph
 from agent.multi_agent_graph import MultiAgentHealthCoach
 from agent.proactive_sentinel import ProactiveSentinelAgent
+from cloud.auth import require_authenticated_user
+from cloud.zip_import_handler import create_presigned_zip_upload
 from mcp_server.server import (
     detect_biometric_anomalies,
     get_granular_sleep_and_goals,
     get_stress_and_cardio_trends,
     get_workout_history,
 )
-from repository import get_health_repository
+from repository import DynamoDBHealthRepository, get_health_repository
 
 # Optional FastAPI integration
 try:
-    from fastapi import FastAPI, HTTPException
+    from fastapi import Depends, FastAPI, HTTPException
+    from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import HTMLResponse
     from pydantic import BaseModel, Field
 
@@ -43,6 +47,19 @@ try:
         title="Samsung-Health-AI-Plus API",
         description="Agentic Multi-Agent Biometric Decision-Support Engine for Galaxy Watch 7 Telemetry",
         version="2.2.0"
+    )
+
+    cors_origins = [
+        origin.strip()
+        for origin in os.environ.get("CORS_ALLOWED_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000").split(",")
+        if origin.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
     class QueryRequest(BaseModel):
@@ -61,6 +78,9 @@ try:
         user_reply: str
         trigger_reason: str = Field(default="Recovery strain check-in")
         date: Optional[str] = None
+
+    class ImportUploadRequest(BaseModel):
+        filename: str = Field(default="samsung_health_export.zip")
 
     agent = BiometricAgentGraph()
     coach = MultiAgentHealthCoach()
@@ -83,9 +103,12 @@ try:
         return {"status": "healthy"}
 
     @app.get("/api/v1/dashboard")
-    def get_dashboard_summary(refresh: bool = False):
+    def get_dashboard_summary(
+        refresh: bool = False,
+        user_id: str = Depends(require_authenticated_user),
+    ):
         """Returns real IST biometrics, Samsung Health goals, workouts, stress, and AI coach plan."""
-        total_days, rows = get_health_repository().get_latest_daily_biometrics(limit=2)
+        total_days, rows = get_health_repository(user_id=user_id).get_latest_daily_biometrics(limit=2)
 
         if not rows:
             raise HTTPException(status_code=404, detail="No biometric telemetry found in data/telemetry.db")
@@ -198,17 +221,23 @@ try:
         }
 
     @app.get("/api/v1/history")
-    def get_history_trends(days: int = 14):
+    def get_history_trends(
+        days: int = 14,
+        user_id: str = Depends(require_authenticated_user),
+    ):
         """Returns chronological daily history for charting (HRV, RHR, Sleep, Stress, Energy)."""
-        return get_health_repository().get_history_series(days=days)
+        return get_health_repository(user_id=user_id).get_history_series(days=days)
 
     @app.get("/api/v1/sentinel/checkin")
-    def get_proactive_checkin():
+    def get_proactive_checkin(user_id: str = Depends(require_authenticated_user)):
         """Evaluates current day recovery and initiates proactive check-in if strain detected."""
         return sentinel.evaluate_daily_status()
 
     @app.post("/api/v1/sentinel/reply")
-    def reply_to_sentinel(req: SentinelReplyRequest):
+    def reply_to_sentinel(
+        req: SentinelReplyRequest,
+        user_id: str = Depends(require_authenticated_user),
+    ):
         """Processes user response to check-in, retrieves relief plan via RAG, and saves to memory."""
         if not req.user_reply.strip():
             raise HTTPException(status_code=400, detail="User reply cannot be empty")
@@ -225,12 +254,15 @@ try:
         )
 
     @app.get("/api/v1/sentinel/memory")
-    def get_memory_history():
+    def get_memory_history(user_id: str = Depends(require_authenticated_user)):
         """Returns stored longitudinal context memories."""
         return sentinel.get_memory_history(limit=10)
 
     @app.post("/api/v1/query")
-    def process_query(req: QueryRequest):
+    def process_query(
+        req: QueryRequest,
+        user_id: str = Depends(require_authenticated_user),
+    ):
         if not req.query.strip():
             raise HTTPException(status_code=400, detail="Query cannot be empty")
         session_id = (req.session_id or "").strip() or str(uuid.uuid4())
@@ -271,7 +303,10 @@ try:
         return result
 
     @app.post("/api/v1/coach")
-    def run_multi_agent_coach(req: CoachRequest):
+    def run_multi_agent_coach(
+        req: CoachRequest,
+        user_id: str = Depends(require_authenticated_user),
+    ):
         goals = {
             "bedtime_target": req.bedtime_target,
             "wake_target": req.wake_target,
@@ -283,9 +318,49 @@ try:
         return res
 
     @app.get("/api/v1/anomalies")
-    def get_anomalies(z_threshold: float = 1.5, lookback_days: int = 30):
+    def get_anomalies(
+        z_threshold: float = 1.5,
+        lookback_days: int = 30,
+        user_id: str = Depends(require_authenticated_user),
+    ):
         anomalies = detect_biometric_anomalies(z_threshold=z_threshold, lookback_days=lookback_days)
         return anomalies.model_dump()
+
+    @app.post("/api/v1/admin/imports/request-upload")
+    def request_zip_import_upload(
+        req: ImportUploadRequest,
+        user_id: str = Depends(require_authenticated_user),
+    ):
+        """Issue a short-lived S3 presigned PUT URL for one-time historical ZIP bootstrap."""
+        repo = get_health_repository(user_id=user_id)
+        if not isinstance(repo, DynamoDBHealthRepository):
+            raise HTTPException(
+                status_code=400,
+                detail="Cloud ZIP upload requires HEALTH_REPOSITORY=dynamodb.",
+            )
+        try:
+            return create_presigned_zip_upload(
+                user_id=user_id,
+                filename=req.filename,
+                repo=repo,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/admin/imports/{import_id}")
+    def get_zip_import_status(
+        import_id: str,
+        user_id: str = Depends(require_authenticated_user),
+    ):
+        """Fetch status and record counts for a historical ZIP import job."""
+        repo = get_health_repository(user_id=user_id)
+        try:
+            job = repo.get_import_job(import_id)
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Import job '{import_id}' not found.")
+        return job.model_dump()
 
 except ImportError:
     app = None
