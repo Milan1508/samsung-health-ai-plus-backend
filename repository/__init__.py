@@ -7,6 +7,7 @@ import os
 from typing import Optional
 
 from repository.base import HealthRepository
+from repository.dynamodb_repo import DynamoDBHealthRepository
 from repository.sqlite_repo import SQLiteHealthRepository
 
 
@@ -19,13 +20,15 @@ def get_health_repository(user_id: Optional[str] = None) -> HealthRepository:
     if backend == "sqlite":
         return SQLiteHealthRepository()
     if backend == "dynamodb":
-        raise RuntimeError(
-            "HEALTH_REPOSITORY='dynamodb' is not yet enabled until DynamoDBHealthRepository "
-            "is implemented in Sub-step 1.3."
-        )
+        return DynamoDBHealthRepository(user_id=user_id)
     raise ValueError(
         f"Unsupported HEALTH_REPOSITORY={backend!r}. Expected 'sqlite' or 'dynamodb'."
     )
 
 
-__all__ = ["HealthRepository", "SQLiteHealthRepository", "get_health_repository"]
+__all__ = [
+    "DynamoDBHealthRepository",
+    "HealthRepository",
+    "SQLiteHealthRepository",
+    "get_health_repository",
+]
