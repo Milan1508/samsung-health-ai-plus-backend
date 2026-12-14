@@ -7,10 +7,8 @@ and persists longitudinal context to user_context_memory in SQLite.
 """
 
 import json
-import sqlite3
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -25,14 +23,13 @@ from guardrails.output_validator import OutputValidator, build_chat_llm
 from guardrails.pii_scrubber import PIIScrubber
 from mcp_server.server import (
     detect_biometric_anomalies,
-    get_db_path,
     get_granular_sleep_and_goals,
     get_recent_user_context,
-    get_ro_connection,
     get_stress_and_cardio_trends,
     get_workout_history,
 )
 from rag.hybrid_retriever import HybridRetriever
+from repository import HealthRepository, get_health_repository
 
 
 class SentinelInterventionResponse(BaseModel):
@@ -49,26 +46,15 @@ class SentinelInterventionResponse(BaseModel):
 
 
 class ProactiveSentinelAgent:
-    def __init__(self):
+    def __init__(self, repo: Optional[HealthRepository] = None):
+        self.repo = repo or get_health_repository()
         self.retriever = HybridRetriever()
         self.scrubber = PIIScrubber()
         self.validator = OutputValidator()
 
     def get_latest_telemetry(self) -> Optional[Dict[str, Any]]:
-        conn = get_ro_connection()
-        try:
-            row = conn.execute("""
-                SELECT date, total_sleep_min, deep_sleep_min, rem_sleep_min,
-                       sleep_score, energy_score, hrv_rmssd_ms, resting_hr_bpm,
-                       skin_temp_delta_c, active_calories, spo2_avg,
-                       respiratory_rate_avg, stress_avg, alerted_stress_count
-                FROM daily_biometrics
-                ORDER BY date DESC
-                LIMIT 1;
-            """).fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
+        _, rows = self.repo.get_latest_daily_biometrics(limit=1)
+        return rows[0] if rows else None
 
     def evaluate_daily_status(self) -> Dict[str, Any]:
         """Evaluate latest day IST biometrics, stress, and goals for proactive check-in."""
@@ -213,34 +199,14 @@ class ProactiveSentinelAgent:
         disclaimer = self.validator.build_contextual_disclaimer(stress_avg=latest_stress)
         full_guidance = f"{parsed.guidance.strip()}\n\n*{disclaimer}*"
 
-        conn = sqlite3.connect(get_db_path())
-        try:
-            cur = conn.cursor()
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS user_context_memory (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, date TEXT,
-                    event_type TEXT, trigger_reason TEXT, user_response TEXT,
-                    agent_guidance TEXT, context_summary TEXT
-                );
-            """)
-            cur.execute("""
-                INSERT INTO user_context_memory (
-                    timestamp, date, event_type, trigger_reason,
-                    user_response, agent_guidance, context_summary
-                ) VALUES (?, ?, ?, ?, ?, ?, ?);
-            """, (
-                datetime.now().isoformat(),
-                date,
-                "proactive_checkin_intervention",
-                trigger_reason,
-                scrubbed_reply,
-                full_guidance,
-                parsed.context_summary,
-            ))
-            conn.commit()
-            memory_id = cur.lastrowid
-        finally:
-            conn.close()
+        memory_id = self.repo.save_user_context_memory(
+            date=date,
+            event_type="proactive_checkin_intervention",
+            trigger_reason=trigger_reason,
+            user_response=scrubbed_reply,
+            agent_guidance=full_guidance,
+            context_summary=parsed.context_summary,
+        )
 
         return {
             "status": "intervention_completed",

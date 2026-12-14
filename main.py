@@ -28,10 +28,10 @@ from agent.proactive_sentinel import ProactiveSentinelAgent
 from mcp_server.server import (
     detect_biometric_anomalies,
     get_granular_sleep_and_goals,
-    get_ro_connection,
     get_stress_and_cardio_trends,
     get_workout_history,
 )
+from repository import get_health_repository
 
 # Optional FastAPI integration
 try:
@@ -85,15 +85,7 @@ try:
     @app.get("/api/v1/dashboard")
     def get_dashboard_summary(refresh: bool = False):
         """Returns real IST biometrics, Samsung Health goals, workouts, stress, and AI coach plan."""
-        conn = get_ro_connection()
-        try:
-            cursor = conn.cursor()
-            total_days = int(cursor.execute("SELECT COUNT(*) FROM daily_biometrics;").fetchone()[0])
-            rows = [dict(r) for r in cursor.execute(
-                "SELECT * FROM daily_biometrics ORDER BY date DESC LIMIT 2;"
-            ).fetchall()]
-        finally:
-            conn.close()
+        total_days, rows = get_health_repository().get_latest_daily_biometrics(limit=2)
 
         if not rows:
             raise HTTPException(status_code=404, detail="No biometric telemetry found in data/telemetry.db")
@@ -208,28 +200,7 @@ try:
     @app.get("/api/v1/history")
     def get_history_trends(days: int = 14):
         """Returns chronological daily history for charting (HRV, RHR, Sleep, Stress, Energy)."""
-        conn = get_ro_connection()
-        try:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT date, hrv_rmssd_ms, resting_hr_bpm, total_sleep_min,
-                       deep_sleep_min, stress_avg, energy_score
-                FROM daily_biometrics
-                ORDER BY date DESC
-                LIMIT ?;
-            """, (days,))
-            rows = list(reversed(cursor.fetchall()))
-
-            return {
-                "labels": [r["date"][5:] for r in rows],
-                "hrv": [r["hrv_rmssd_ms"] for r in rows],
-                "rhr": [r["resting_hr_bpm"] for r in rows],
-                "sleep_hours": [round(r["total_sleep_min"] / 60.0, 1) for r in rows],
-                "stress": [round(float(r["stress_avg"] or 0.0), 1) for r in rows],
-                "energy_score": [round(float(r["energy_score"] or 0.0), 1) for r in rows],
-            }
-        finally:
-            conn.close()
+        return get_health_repository().get_history_series(days=days)
 
     @app.get("/api/v1/sentinel/checkin")
     def get_proactive_checkin():
