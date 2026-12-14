@@ -4,8 +4,6 @@ FastMCP Server exposing read-only biometric telemetry tools.
 Strictly adheres to read-only SQLite URI (mode=ro).
 """
 
-import os
-import sqlite3
 import sys
 from pathlib import Path
 
@@ -33,30 +31,6 @@ mcp = FastMCP("WearableTelemetry")
 
 def _get_repo() -> HealthRepository:
     return get_health_repository()
-
-
-def get_db_path() -> str:
-    default_path = PROJECT_ROOT / "data" / "telemetry.db"
-    return os.environ.get("DATABASE_PATH", str(default_path))
-
-
-def get_ro_connection() -> sqlite3.Connection:
-    """
-    Opens SQLite strictly in read-only URI mode.
-    Ensures zero mutation capability from the agent or MCP server.
-    """
-    db_path = get_db_path()
-    if not os.path.exists(db_path):
-        raise FileNotFoundError(
-            f"Telemetry database not found at {db_path}. "
-            "Please place your Samsung Health export in data/samsung_export/ and run scripts/ingest_samsung_export.py."
-        )
-
-    abs_path = os.path.abspath(db_path).replace("\\", "/")
-    uri = f"file:{abs_path}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
 
 
 @mcp.tool()

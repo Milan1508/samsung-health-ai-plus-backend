@@ -5,20 +5,18 @@ Specialist Agent Engines for the Multi-Agent Clinical & Lifestyle Decision-Suppo
 Specialists:
 1. TelemetrySpecialist: Interfaces with FastMCP tools (sleep, HRV, resting HR, anomalies).
 2. ReadinessEngine: Computes composite 0-100 Readiness Score and Energy Budget.
-3. ChronoScheduleEngine: Computes personalized circadian timetable tailored to bedtime/wake goals.
-4. ClinicalEvidenceSpecialist: Retrieves Hybrid RAG evidence and enforces FDA SaMD boundaries.
+3. ClinicalEvidenceSpecialist: Retrieves Hybrid RAG evidence and enforces FDA SaMD boundaries.
 """
 
 import sys
 from pathlib import Path
-from typing import Dict, Any, List
-from datetime import datetime, timedelta
+from typing import Dict, Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from agent.state import UserGoals, ScheduleItem, ReadinessAssessment
+from agent.state import UserGoals, ReadinessAssessment
 from mcp_server.server import get_sleep_summary, get_hrv_trend, detect_biometric_anomalies
 from rag.hybrid_retriever import HybridRetriever
 
@@ -126,113 +124,6 @@ class ReadinessEngine:
             rhr_delta_bpm=round(rhr_delta, 1),
             hrv_rmssd_z=round(hrv_delta_pct * 2.0, 2)
         )
-
-
-class ChronoScheduleEngine:
-    """
-    Agent 3: Behavioral Goals & Chrono-Scheduling Specialist.
-    Calculates exact circadian anchors tailored to user goals (e.g. 10:00 PM – 6:00 AM)
-    and current physiological readiness.
-    """
-    def generate_schedule(self, readiness: ReadinessAssessment, goals: UserGoals) -> List[ScheduleItem]:
-        bedtime_str = goals.bedtime_target
-        wake_str = goals.wake_target
-
-        try:
-            wake_hour = int(wake_str.split(":")[0])
-            wake_min = int(wake_str.split(":")[1])
-        except Exception:
-            wake_hour, wake_min = 6, 0
-
-        try:
-            bed_hour = int(bedtime_str.split(":")[0])
-            bed_min = int(bedtime_str.split(":")[1])
-        except Exception:
-            bed_hour, bed_min = 22, 0
-
-        # Construct chronobiological itinerary
-        items: List[ScheduleItem] = []
-
-        # 1. Morning Light Entrainment (15-45m post wake)
-        wake_base_dt = datetime(2026, 1, 1, wake_hour, wake_min)
-        w1_start_dt = wake_base_dt + timedelta(minutes=15)
-        w1_end_dt = wake_base_dt + timedelta(minutes=45)
-        items.append(ScheduleItem(
-            time_window=f"{w1_start_dt.strftime('%H:%M')} – {w1_end_dt.strftime('%H:%M')}",
-            activity_title="Outdoor Sunlight Viewing (Circadian Reset)",
-            physiological_purpose="Triggers retinal melanopsin activation, setting the suprachiasmatic nucleus (SCN) circadian timer and initiating the 14-hour melatonin synthesis clock [Source: recovery_protocols.md].",
-            category="circadian"
-        ))
-
-        # 2. Cortisol Awakening Deep Work Window (2h to 4.5h post wake)
-        c_start_dt = wake_base_dt + timedelta(hours=2)
-        c_end_dt = wake_base_dt + timedelta(hours=4, minutes=30)
-        items.append(ScheduleItem(
-            time_window=f"{c_start_dt.strftime('%H:%M')} – {c_end_dt.strftime('%H:%M')}",
-            activity_title="Cognitive Peak & High-Focus Work Window",
-            physiological_purpose="Capitalizes on natural post-awakening cortisol and dopamine synergy for demanding strategic reasoning and complex tasks.",
-            category="productivity"
-        ))
-
-        # 3. Caffeine & Stimulant Curfew (10.5 hours before target sleep)
-        bed_base_dt = datetime(2026, 1, 1, bed_hour, bed_min)
-        caffeine_cutoff_dt = bed_base_dt - timedelta(hours=10, minutes=30)
-        items.append(ScheduleItem(
-            time_window=f"Strictly before {caffeine_cutoff_dt.strftime('%H:%M')}",
-            activity_title="Caffeine & Stimulant Curfew",
-            physiological_purpose=f"Ensures complete adenosine receptor clearance before your {bedtime_str} sleep target (caffeine biological half-life ~5-7 hours). Prevents sleep latency elongation and REM fragmentation.",
-            category="nutrition"
-        ))
-
-        # 4. Physical Training Window (aligned with readiness tier)
-        # Late afternoon (16:30 - 17:30) corresponds with circadian peak core body temperature & grip strength
-        t_start = "16:30"
-        t_end = "17:30"
-        if readiness.readiness_score >= 80:
-            training_title = f"High-Intensity Workout ({goals.workout_preference})"
-            training_desc = f"Readiness is Optimal ({readiness.readiness_score}/100). Full green light for heavy strength or VO2 max training up to ~{readiness.energy_budget_kcal} active kcal."
-        elif readiness.readiness_score >= 65:
-            training_title = f"Moderate Conditioning / Hypertrophy ({goals.workout_preference})"
-            training_desc = f"Readiness is Moderate ({readiness.readiness_score}/100). Prioritize Zone 2 aerobic base or moderate volume resistance (cap active burn ~{readiness.energy_budget_kcal} kcal)."
-        else:
-            training_title = "Active Recovery & Mobility Protocol"
-            training_desc = f"Readiness is Low ({readiness.readiness_score}/100). Autonomic reserve is strained; substitute high-intensity training with low-heart-rate walking and joint mobility (cap ~{readiness.energy_budget_kcal} kcal)."
-
-        items.append(ScheduleItem(
-            time_window=f"{t_start} – {t_end}",
-            activity_title=training_title,
-            physiological_purpose=f"{training_desc} Aligns with circadian core body temperature and neuromuscular efficiency peak [Source: recovery_protocols.md].",
-            category="training"
-        ))
-
-        # 5. Metabolic Dinner Cut-off (3 hours prior to sleep)
-        dinner_cutoff_dt = bed_base_dt - timedelta(hours=goals.meal_fasting_hours)
-        dinner_start_dt = dinner_cutoff_dt - timedelta(minutes=45)
-        items.append(ScheduleItem(
-            time_window=f"{dinner_start_dt.strftime('%H:%M')} – {dinner_cutoff_dt.strftime('%H:%M')}",
-            activity_title="Final Caloric Intake Window (Dinner Cutoff)",
-            physiological_purpose=f"Completing meals {goals.meal_fasting_hours}h before {bedtime_str} prevents nocturnal gastrointestinal thermogenesis and allows nocturnal resting heart rate to reach its circadian nadir [Source: circadian_temp.md].",
-            category="nutrition"
-        ))
-
-        # 6. Digital & Thermal Wind-down (45 mins before sleep)
-        wind_start_dt = bed_base_dt - timedelta(minutes=45)
-        items.append(ScheduleItem(
-            time_window=f"{wind_start_dt.strftime('%H:%M')} – {bedtime_str}",
-            activity_title="Parasympathetic Down-Regulation & Room Cooling",
-            physiological_purpose="Dim blue/ambient lighting to allow uninhibited pineal melatonin release. Cool bedroom to 18°C–20°C and practice 5 mins of 4-7-8 breathing to shift autonomic balance toward vagal rest [Source: sleep_architecture.md].",
-            category="wind_down"
-        ))
-
-        # 7. Bedtime
-        items.append(ScheduleItem(
-            time_window=f"{bedtime_str} Sharp",
-            activity_title=f"In-Bed Lights Out (Target Wake: {wake_str})",
-            physiological_purpose="Ensures consistent 8.0-hour sleep opportunity window to anchor ultradian N3 slow-wave and REM sleep cycles [Source: sleep_architecture.md].",
-            category="wind_down"
-        ))
-
-        return items
 
 
 class ClinicalEvidenceSpecialist:
