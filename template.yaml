@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Samsung Health AI Plus — Phase 1 Serverless Foundation (ap-south-1)
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+    Description: Isolated deployment environment name (dev or prod)
+
+  AllowedCognitoSub:
+    Type: String
+    Default: ""
+    Description: Optional Cognito user sub to enforce single-user access after user creation
+
+  CorsAllowedOrigins:
+    Type: CommaDelimitedList
+    Default: "http://localhost:8000"
+    Description: Allowed CORS origins (never '*' with credentials)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Tags:
+      Project: samsung-health-ai-plus
+      Environment: !Ref EnvironmentName
+
+Resources:
+
+  # ── 1. Amazon DynamoDB (Single-Table HealthStore) ──────────────────────────
+  HealthStoreTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "samsung-health-store-${EnvironmentName}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ── 2. Private S3 Bucket for One-Time Historical ZIP Bootstrap ─────────────
+  ImportStagingBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "samsung-health-ai-staging-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireRawZipsAfter7Days
+            Status: Enabled
+            Prefix: imports/
+            ExpirationInDays: 7
+
+  # ── 3. Amazon Cognito (Single Private User Pool + Public Mobile Client) ────
+  HealthUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "samsung-health-users-${EnvironmentName}"
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+
+  HealthUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "samsung-health-android-${EnvironmentName}"
+      UserPoolId: !Ref HealthUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+      PreventUserExistenceErrors: ENABLED
+      SupportedIdentityProviders:
+        - COGNITO
+
+  # ── 4. API Gateway HTTP API with Cognito JWT Authorizer ───────────────────
+  HealthHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: "$default"
+      CorsConfiguration:
+        AllowOrigins: !Ref CorsAllowedOrigins
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${HealthUserPool}"
+              audience:
+                - !Ref HealthUserPoolClient
+
+  # ── 5. Lightweight FastAPI + Mangum Lambda ────────────────────────────────
+  HealthApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      FunctionName: !Sub "samsung-health-api-${EnvironmentName}"
+      CodeUri: .
+      Handler: cloud.api_lambda.lambda_handler
+      MemorySize: 512
+      Timeout: 29
+      Environment:
+        Variables:
+          HEALTH_REPOSITORY: dynamodb
+          DYNAMODB_TABLE: !Ref HealthStoreTable
+          IMPORT_BUCKET: !Sub "samsung-health-ai-staging-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}"
+          AUTH_MODE: cognito
+          ALLOWED_COGNITO_SUB: !Ref AllowedCognitoSub
+          CORS_ALLOWED_ORIGINS: !Join [",", !Ref CorsAllowedOrigins]
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: DynamoDBHealthStoreAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt HealthStoreTable.Arn
+                - !Sub "${HealthStoreTable.Arn}/index/GSI1"
+            - Sid: S3PresignPutAccess
+              Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "arn:aws:s3:::samsung-health-ai-staging-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}/imports/*"
+      Events:
+        HealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HealthHttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HealthHttpApi
+            Path: /{proxy+}
+            Method: ANY
+
+  # ── 6. S3-Triggered ZIP Bootstrap Import Lambda ───────────────────────────
+  ZipImportFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      FunctionName: !Sub "samsung-health-zip-import-${EnvironmentName}"
+      CodeUri: .
+      Handler: cloud.zip_import_handler.s3_import_lambda_handler
+      MemorySize: 1024
+      Timeout: 300
+      Environment:
+        Variables:
+          DYNAMODB_TABLE: !Ref HealthStoreTable
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: DynamoDBBatchWriteImport
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:BatchWriteItem
+              Resource:
+                - !GetAtt HealthStoreTable.Arn
+            - Sid: S3ReadAndCleanupStagingZip
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:DeleteObject
+              Resource: !Sub "arn:aws:s3:::samsung-health-ai-staging-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}/imports/*"
+      Events:
+        ZipUploaded:
+          Type: S3
+          Properties:
+            Bucket: !Ref ImportStagingBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: imports/
+                  - Name: suffix
+                    Value: .zip
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway HTTP API endpoint URL
+    Value: !Sub "https://${HealthHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+
+  DynamoDBTableName:
+    Description: HealthStore DynamoDB table name
+    Value: !Ref HealthStoreTable
+
+  ImportStagingBucketName:
+    Description: Private S3 bucket for historical ZIP uploads
+    Value: !Ref ImportStagingBucket
+
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref HealthUserPool
+
+  CognitoAppClientId:
+    Description: Cognito public Android app client ID
+    Value: !Ref HealthUserPoolClient
