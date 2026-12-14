@@ -21,6 +21,8 @@ data/samsung_export/*
 
 # Temporary / local notes
 temp/
+.aws-sam/
+.pytest_cache/
 
 # IDEs
 .vscode/
