@@ -8,16 +8,22 @@ while preserving user_context_memory.
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import re
 import sqlite3
+import sys
 import zipfile
-from datetime import datetime, timedelta
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from repository.base import NormalizedHealthRecord
 DEFAULT_EXPORT_DIR = PROJECT_ROOT / "data" / "samsung_export"
 DB_PATH = PROJECT_ROOT / "data" / "telemetry.db"
 IST_OFFSET = timedelta(hours=5, minutes=30)
@@ -68,6 +74,25 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 def _ms_to_hhmm(ms_val: float) -> str:
     mins = int(round(ms_val / 60000.0)) % (24 * 60)
     return f"{mins // 60:02d}:{mins % 60:02d}"
+
+
+def _ist_str_to_utc_iso(ist_str: str) -> str:
+    """Convert 'YYYY-MM-DD HH:MM:SS' IST string to canonical UTC ISO-8601."""
+    if not ist_str or len(ist_str) < 19:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    dt_utc = datetime.strptime(ist_str[:19], "%Y-%m-%d %H:%M:%S") - IST_OFFSET
+    return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_zip_members(z: zipfile.ZipFile) -> None:
+    """Reject path traversal, absolute paths, or Windows drive-letter ZIP entries."""
+    for info in z.infolist():
+        name = info.filename
+        if name.startswith(("/", "\\")) or (len(name) > 1 and name[1] == ":"):
+            raise ValueError(f"Unsafe absolute ZIP entry rejected: {name}")
+        parts = PurePosixPath(name.replace("\\", "/")).parts
+        if ".." in parts:
+            raise ValueError(f"Path traversal ZIP entry rejected: {name}")
 
 
 def _open_samsung_csv(z: zipfile.ZipFile, csv_path: str) -> Tuple[List[str], csv.reader]:
@@ -579,6 +604,165 @@ class SamsungHealthZipIngester:
             })
         return goals
 
+    def _build_normalized_datasets(
+        self, z: zipfile.ZipFile, user_id: str
+    ) -> Dict[str, Any]:
+        """Parse an open Samsung Health ZIP into normalized dict lists shared by SQLite & DynamoDB."""
+        _validate_zip_members(z)
+        json_idx = self.build_json_index(z)
+        sleep_data = self.parse_sleep_and_naps(z)
+        autonomics, activity = self.parse_vitality_and_activity(z)
+        temp_delta, spo2_data = self.parse_skin_temp_and_spo2(z)
+        workouts = self.parse_workouts(z, json_idx)
+        cardio_stress = self.parse_cardio_and_stress(z, json_idx)
+        goals = self.parse_user_goals(z)
+
+        workouts_by_date: Dict[str, List[Dict[str, Any]]] = {}
+        for w in workouts:
+            workouts_by_date.setdefault(w["date_ist"], []).append(w)
+
+        all_dates = sorted(
+            d for d in set(sleep_data) | set(autonomics) | set(activity) | set(cardio_stress)
+            if d.startswith("20")
+        )
+        all_hrvs = [v["hrv_rmssd_ms"] for v in autonomics.values()]
+        all_rhrs = [v["resting_hr_bpm"] for v in autonomics.values()]
+        med_hrv = round(sum(all_hrvs) / len(all_hrvs), 1) if all_hrvs else 135.0
+        med_rhr = round(sum(all_rhrs) / len(all_rhrs), 1) if all_rhrs else 50.0
+
+        daily_biometrics: List[Dict[str, Any]] = []
+        for d in all_dates:
+            s = sleep_data.get(d, {})
+            auto = autonomics.get(d, {})
+            act = activity.get(d, {})
+            cs = cardio_stress.get(d, {})
+            sp = spo2_data.get(d, {})
+            w_list = workouts_by_date.get(d, [])
+            rmssd_raw = round(sum(cs["rmssd_vals"]) / len(cs["rmssd_vals"]), 1) if cs.get("rmssd_vals") else med_hrv
+            sdnn_raw = round(sum(cs["sdnn_vals"]) / len(cs["sdnn_vals"]), 1) if cs.get("sdnn_vals") else 0.0
+            hr_avg = round(sum(cs["hr_vals"]) / len(cs["hr_vals"]), 1) if cs.get("hr_vals") else 0.0
+            resp_avg = round(sum(cs["resp_vals"]) / len(cs["resp_vals"]), 1) if cs.get("resp_vals") else 0.0
+            stress_avg = round(sum(cs["stress_vals"]) / len(cs["stress_vals"]), 1) if cs.get("stress_vals") else 0.0
+            vo2s = [w["vo2_max"] for w in w_list if w["vo2_max"] > 0]
+            daily_biometrics.append({
+                "date": d,
+                "user_id": user_id,
+                "device_serial": "Galaxy-Watch-7",
+                "total_sleep_min": round(s.get("total_sleep_min", 0.0), 1),
+                "deep_sleep_min": round(s.get("deep_min", 0.0), 1),
+                "rem_sleep_min": round(s.get("rem_min", 0.0), 1),
+                "sleep_score": round(s.get("sleep_score", 0.0), 1),
+                "energy_score": round(auto.get("energy_score", 80.0), 1),
+                "hrv_rmssd_ms": round(auto.get("hrv_rmssd_ms", rmssd_raw), 1),
+                "resting_hr_bpm": round(auto.get("resting_hr_bpm", med_rhr), 1),
+                "skin_temp_delta_c": round(temp_delta.get(d, 0.0), 2),
+                "step_count": round(act.get("step_count", 0.0), 0),
+                "active_calories": round(act.get("active_calories", act.get("step_calories", 0.0)), 1),
+                "spo2_avg": round(sp.get("spo2_avg", 95.0), 1),
+                "awake_sleep_min": round(s.get("awake_min", 0.0), 1),
+                "light_sleep_min": round(s.get("light_min", 0.0), 1),
+                "hrv_sdnn_ms": sdnn_raw,
+                "hr_day_avg_bpm": hr_avg,
+                "spo2_min": round(sp.get("spo2_min", 95.0), 1),
+                "respiratory_rate_avg": resp_avg,
+                "stress_avg": stress_avg,
+                "alerted_stress_count": len(cs.get("alerted_times", [])),
+                "exercise_calories": round(act.get("exercise_calories", 0.0), 1),
+                "workout_count": len(w_list),
+                "vo2_max": round(max(vo2s), 2) if vo2s else 0.0,
+            })
+
+        daily_cardio_rows: List[Dict[str, Any]] = []
+        for d, cs in sorted(cardio_stress.items()):
+            if not d.startswith("20"):
+                continue
+            sv, hv, rv = cs["stress_vals"], cs["hr_vals"], cs["resp_vals"]
+            daily_cardio_rows.append({
+                "date_ist": d,
+                "stress_avg": round(sum(sv) / len(sv), 1) if sv else 0.0,
+                "stress_min": round(min(sv), 1) if sv else 0.0,
+                "stress_max": round(max(sv), 1) if sv else 0.0,
+                "stress_samples": len(sv),
+                "alerted_stress_count": len(cs["alerted_times"]),
+                "alerted_stress_times_ist": list(cs["alerted_times"]),
+                "hr_avg_bpm": round(sum(hv) / len(hv), 1) if hv else 0.0,
+                "hr_min_bpm": round(min(cs["hr_min"]), 1) if cs["hr_min"] else (round(min(hv), 1) if hv else 0.0),
+                "hr_max_bpm": round(max(cs["hr_max"]), 1) if cs["hr_max"] else (round(max(hv), 1) if hv else 0.0),
+                "hr_samples": len(hv),
+                "hrv_rmssd_raw_ms": round(sum(cs["rmssd_vals"]) / len(cs["rmssd_vals"]), 1) if cs["rmssd_vals"] else 0.0,
+                "hrv_sdnn_ms": round(sum(cs["sdnn_vals"]) / len(cs["sdnn_vals"]), 1) if cs["sdnn_vals"] else 0.0,
+                "hrv_sessions": cs["hrv_sessions"],
+                "resp_rate_avg": round(sum(rv) / len(rv), 1) if rv else 0.0,
+                "resp_rate_min": round(min(rv), 1) if rv else 0.0,
+                "resp_rate_max": round(max(rv), 1) if rv else 0.0,
+                "ecg_count": cs["ecg_count"],
+                "ecg_latest_classification": cs["ecg_latest_cls"],
+                "ecg_latest_hr": cs["ecg_latest_hr"],
+                "breathing_cycles": cs["breathing_cycles"],
+                "mindfulness_min": round(cs["mindfulness_min"], 1),
+                "mood_notes": list(cs["mood_notes"]),
+            })
+
+        sleep_details_rows: List[Dict[str, Any]] = [
+            {
+                "date_ist": d,
+                "bedtime_ist": v["bedtime_ist"],
+                "waketime_ist": v["waketime_ist"],
+                "session_count": v["session_count"],
+                "total_sleep_min": round(v["total_sleep_min"], 1),
+                "actual_sleep_min": v["actual_sleep_min"],
+                "awake_min": round(v["awake_min"], 1),
+                "light_min": round(v["light_min"], 1),
+                "deep_min": round(v["deep_min"], 1),
+                "rem_min": round(v["rem_min"], 1),
+                "sleep_score": v["sleep_score"],
+                "efficiency": v["efficiency"],
+                "sleep_latency_min": v["sleep_latency_min"],
+                "mental_recovery": v["mental_recovery"],
+                "physical_recovery": v["physical_recovery"],
+                "raw_sensor_sessions": v["raw_sensor_sessions"],
+                "nap_count": v["nap_count"],
+                "nap_total_min": round(v["nap_total_min"], 1),
+                "nap_energy_delta": round(v["nap_energy_delta"], 2),
+            }
+            for d, v in sorted(sleep_data.items()) if d.startswith("20")
+        ]
+
+        workout_records: List[NormalizedHealthRecord] = []
+        for w in workouts:
+            uid = w["datauuid"] or hashlib.sha256(
+                f"{w['start_time_ist']}|{w['exercise_name']}|{w['duration_min']}".encode("utf-8")
+            ).hexdigest()[:16]
+            evt_utc = _ist_str_to_utc_iso(w["start_time_ist"])
+            workout_records.append(NormalizedHealthRecord(
+                source_system="SAMSUNG_HEALTH_ZIP",
+                source_data_type="EXERCISE",
+                source_record_id=uid,
+                event_time_utc=evt_utc,
+                change_time_utc=evt_utc,
+                date_ist=w["date_ist"],
+                source_device_id="Galaxy-Watch-7",
+                payload=w,
+            ))
+
+        return {
+            "daily_biometrics": daily_biometrics,
+            "workouts": workouts,
+            "workout_records": workout_records,
+            "daily_cardio_stress": daily_cardio_rows,
+            "sleep_details_and_naps": sleep_details_rows,
+            "user_health_goals": goals,
+        }
+
+    def extract_normalized_bundle(
+        self, zip_path: Path, user_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Validate and parse a Samsung Health ZIP archive for cloud or local persistence."""
+        resolved_zip = Path(zip_path)
+        uid = user_id or (resolved_zip.stem.split("_")[1] if "_" in resolved_zip.stem else "user_samsung")
+        with zipfile.ZipFile(resolved_zip, "r") as z:
+            return self._build_normalized_datasets(z, uid)
+
     def ingest(self):
         print("=" * 80)
         print(" SAMSUNG HEALTH SDK 1.1.0 IST MULTI-TABLE INGESTION ENGINE")
@@ -586,38 +770,25 @@ class SamsungHealthZipIngester:
         zip_path = self.locate_zip()
         print(f"Archive: {zip_path.name} -> {self.db_path}")
 
-        with zipfile.ZipFile(zip_path, "r") as z:
-            json_idx = self.build_json_index(z)
-            sleep_data = self.parse_sleep_and_naps(z)
-            autonomics, activity = self.parse_vitality_and_activity(z)
-            temp_delta, spo2_data = self.parse_skin_temp_and_spo2(z)
-            workouts = self.parse_workouts(z, json_idx)
-            cardio_stress = self.parse_cardio_and_stress(z, json_idx)
-            goals = self.parse_user_goals(z)
-
-        workouts_by_date: Dict[str, List[Dict[str, Any]]] = {}
-        for w in workouts:
-            workouts_by_date.setdefault(w["date_ist"], []).append(w)
-
-        all_dates = sorted(d for d in set(sleep_data) | set(autonomics) | set(activity) | set(cardio_stress) if d.startswith("20"))
         user_id = zip_path.stem.split("_")[1] if "_" in zip_path.stem else "user_samsung"
+        bundle = self.extract_normalized_bundle(zip_path, user_id=user_id)
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path)
-        self._write_tables(conn, user_id, all_dates, sleep_data, autonomics, activity, temp_delta, spo2_data, workouts, workouts_by_date, cardio_stress, goals)
+        self._write_tables(conn, bundle)
         conn.commit()
         conn.close()
 
-        print(f"  * daily_biometrics:       {len(all_dates)} days ({all_dates[0]} to {all_dates[-1]} IST)")
-        print(f"  * workouts:               {len(workouts)} sessions")
-        print(f"  * daily_cardio_stress:    {len(cardio_stress)} days")
-        print(f"  * sleep_details_and_naps: {len(sleep_data)} days")
-        print(f"  * user_health_goals:      {len(goals)} goals")
+        daily = bundle["daily_biometrics"]
+        date_span = f"{daily[0]['date']} to {daily[-1]['date']} IST" if daily else "no dates"
+        print(f"  * daily_biometrics:       {len(daily)} days ({date_span})")
+        print(f"  * workouts:               {len(bundle['workouts'])} sessions")
+        print(f"  * daily_cardio_stress:    {len(bundle['daily_cardio_stress'])} days")
+        print(f"  * sleep_details_and_naps: {len(bundle['sleep_details_and_naps'])} days")
+        print(f"  * user_health_goals:      {len(bundle['user_health_goals'])} goals")
         print("=" * 80)
 
-    def _write_tables(self, conn: sqlite3.Connection, user_id: str, all_dates: List[str],
-                      sleep_data, autonomics, activity, temp_delta, spo2_data,
-                      workouts, workouts_by_date, cardio_stress, goals) -> None:
+    def _write_tables(self, conn: sqlite3.Connection, bundle: Dict[str, Any]) -> None:
         cur = conn.cursor()
         cur.execute("""
             CREATE TABLE IF NOT EXISTS user_context_memory (
@@ -679,38 +850,17 @@ class SamsungHealthZipIngester:
             );
         """)
 
-        all_hrvs = [v["hrv_rmssd_ms"] for v in autonomics.values()]
-        all_rhrs = [v["resting_hr_bpm"] for v in autonomics.values()]
-        med_hrv = round(sum(all_hrvs) / len(all_hrvs), 1) if all_hrvs else 135.0
-        med_rhr = round(sum(all_rhrs) / len(all_rhrs), 1) if all_rhrs else 50.0
-
-        bio_rows = []
-        for d in all_dates:
-            s = sleep_data.get(d, {})
-            auto = autonomics.get(d, {})
-            act = activity.get(d, {})
-            cs = cardio_stress.get(d, {})
-            sp = spo2_data.get(d, {})
-            w_list = workouts_by_date.get(d, [])
-            rmssd_raw = round(sum(cs["rmssd_vals"]) / len(cs["rmssd_vals"]), 1) if cs.get("rmssd_vals") else med_hrv
-            sdnn_raw = round(sum(cs["sdnn_vals"]) / len(cs["sdnn_vals"]), 1) if cs.get("sdnn_vals") else 0.0
-            hr_avg = round(sum(cs["hr_vals"]) / len(cs["hr_vals"]), 1) if cs.get("hr_vals") else 0.0
-            resp_avg = round(sum(cs["resp_vals"]) / len(cs["resp_vals"]), 1) if cs.get("resp_vals") else 0.0
-            stress_avg = round(sum(cs["stress_vals"]) / len(cs["stress_vals"]), 1) if cs.get("stress_vals") else 0.0
-            vo2s = [w["vo2_max"] for w in w_list if w["vo2_max"] > 0]
-            bio_rows.append((
-                d, user_id, "Galaxy-Watch-7",
-                round(s.get("total_sleep_min", 0.0), 1), round(s.get("deep_min", 0.0), 1), round(s.get("rem_min", 0.0), 1),
-                round(s.get("sleep_score", 0.0), 1), round(auto.get("energy_score", 80.0), 1),
-                round(auto.get("hrv_rmssd_ms", rmssd_raw), 1), round(auto.get("resting_hr_bpm", med_rhr), 1),
-                round(temp_delta.get(d, 0.0), 2), round(act.get("step_count", 0.0), 0),
-                round(act.get("active_calories", act.get("step_calories", 0.0)), 1), round(sp.get("spo2_avg", 95.0), 1),
-                round(s.get("awake_min", 0.0), 1), round(s.get("light_min", 0.0), 1), sdnn_raw,
-                hr_avg, round(sp.get("spo2_min", 95.0), 1), resp_avg, stress_avg,
-                len(cs.get("alerted_times", [])), round(act.get("exercise_calories", 0.0), 1),
-                len(w_list), round(max(vo2s), 2) if vo2s else 0.0,
-            ))
-        cur.executemany(f"INSERT INTO daily_biometrics VALUES ({','.join('?' * 25)});", bio_rows)
+        bio_cols = (
+            "date", "user_id", "device_serial", "total_sleep_min", "deep_sleep_min", "rem_sleep_min",
+            "sleep_score", "energy_score", "hrv_rmssd_ms", "resting_hr_bpm", "skin_temp_delta_c",
+            "step_count", "active_calories", "spo2_avg", "awake_sleep_min", "light_sleep_min",
+            "hrv_sdnn_ms", "hr_day_avg_bpm", "spo2_min", "respiratory_rate_avg", "stress_avg",
+            "alerted_stress_count", "exercise_calories", "workout_count", "vo2_max",
+        )
+        cur.executemany(
+            f"INSERT INTO daily_biometrics VALUES ({','.join('?' * 25)});",
+            [tuple(row[c] for c in bio_cols) for row in bundle["daily_biometrics"]],
+        )
 
         cur.executemany(
             "INSERT INTO workouts (datauuid, date_ist, start_time_ist, end_time_ist, exercise_type_code, exercise_name, "
@@ -719,42 +869,42 @@ class SamsungHealthZipIngester:
             [(w["datauuid"], w["date_ist"], w["start_time_ist"], w["end_time_ist"], w["exercise_type_code"],
               w["exercise_name"], w["duration_min"], w["calories"], w["distance_m"], w["mean_hr"], w["max_hr"],
               w["min_hr"], w["vo2_max"], w["recovery_hr_drop_1min"], w["hr_zone_at"], w["hr_zone_ant"], w["hr_zone_max"])
-             for w in workouts],
+             for w in bundle["workouts"]],
         )
 
-        cs_rows = []
-        for d, cs in sorted(cardio_stress.items()):
-            if not d.startswith("20"):
-                continue
-            sv, hv, rv = cs["stress_vals"], cs["hr_vals"], cs["resp_vals"]
-            cs_rows.append((
-                d,
-                round(sum(sv) / len(sv), 1) if sv else 0.0, round(min(sv), 1) if sv else 0.0, round(max(sv), 1) if sv else 0.0, len(sv),
-                len(cs["alerted_times"]), json.dumps(cs["alerted_times"]),
-                round(sum(hv) / len(hv), 1) if hv else 0.0,
-                round(min(cs["hr_min"]), 1) if cs["hr_min"] else (round(min(hv), 1) if hv else 0.0),
-                round(max(cs["hr_max"]), 1) if cs["hr_max"] else (round(max(hv), 1) if hv else 0.0), len(hv),
-                round(sum(cs["rmssd_vals"]) / len(cs["rmssd_vals"]), 1) if cs["rmssd_vals"] else 0.0,
-                round(sum(cs["sdnn_vals"]) / len(cs["sdnn_vals"]), 1) if cs["sdnn_vals"] else 0.0,
-                cs["hrv_sessions"],
-                round(sum(rv) / len(rv), 1) if rv else 0.0, round(min(rv), 1) if rv else 0.0, round(max(rv), 1) if rv else 0.0,
-                cs["ecg_count"], cs["ecg_latest_cls"], cs["ecg_latest_hr"],
-                cs["breathing_cycles"], round(cs["mindfulness_min"], 1), json.dumps(cs["mood_notes"]),
-            ))
-        cur.executemany(f"INSERT INTO daily_cardio_stress VALUES ({','.join('?' * 23)});", cs_rows)
+        cs_cols = (
+            "date_ist", "stress_avg", "stress_min", "stress_max", "stress_samples",
+            "alerted_stress_count", "alerted_stress_times_ist", "hr_avg_bpm", "hr_min_bpm",
+            "hr_max_bpm", "hr_samples", "hrv_rmssd_raw_ms", "hrv_sdnn_ms", "hrv_sessions",
+            "resp_rate_avg", "resp_rate_min", "resp_rate_max", "ecg_count",
+            "ecg_latest_classification", "ecg_latest_hr", "breathing_cycles",
+            "mindfulness_min", "mood_notes",
+        )
+        cur.executemany(
+            f"INSERT INTO daily_cardio_stress VALUES ({','.join('?' * 23)});",
+            [
+                tuple(
+                    json.dumps(row[c]) if c in ("alerted_stress_times_ist", "mood_notes") else row[c]
+                    for c in cs_cols
+                )
+                for row in bundle["daily_cardio_stress"]
+            ],
+        )
 
+        sl_cols = (
+            "date_ist", "bedtime_ist", "waketime_ist", "session_count", "total_sleep_min",
+            "actual_sleep_min", "awake_min", "light_min", "deep_min", "rem_min",
+            "sleep_score", "efficiency", "sleep_latency_min", "mental_recovery",
+            "physical_recovery", "raw_sensor_sessions", "nap_count", "nap_total_min",
+            "nap_energy_delta",
+        )
         cur.executemany(
             f"INSERT INTO sleep_details_and_naps VALUES ({','.join('?' * 19)});",
-            [(d, v["bedtime_ist"], v["waketime_ist"], v["session_count"], round(v["total_sleep_min"], 1),
-              v["actual_sleep_min"], round(v["awake_min"], 1), round(v["light_min"], 1), round(v["deep_min"], 1),
-              round(v["rem_min"], 1), v["sleep_score"], v["efficiency"], v["sleep_latency_min"],
-              v["mental_recovery"], v["physical_recovery"], v["raw_sensor_sessions"],
-              v["nap_count"], round(v["nap_total_min"], 1), round(v["nap_energy_delta"], 2))
-             for d, v in sorted(sleep_data.items()) if d.startswith("20")],
+            [tuple(row[c] for c in sl_cols) for row in bundle["sleep_details_and_naps"]],
         )
         cur.executemany(
             "INSERT INTO user_health_goals VALUES (?,?,?,?);",
-            [(g["goal_type"], g["updated_at_ist"], g["target_value"], g["details_json"]) for g in goals],
+            [(g["goal_type"], g["updated_at_ist"], g["target_value"], g["details_json"]) for g in bundle["user_health_goals"]],
         )
         cur.execute("CREATE INDEX IF NOT EXISTS idx_biometrics_date ON daily_biometrics(date);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_workouts_date ON workouts(date_ist);")
