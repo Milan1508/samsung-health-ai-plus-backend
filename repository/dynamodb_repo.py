@@ -653,3 +653,53 @@ class DynamoDBHealthRepository:
             r.pop("PK", None)
             r.pop("SK", None)
         return rows
+
+    def get_chat_history(self, session_id: str, limit: int = 12) -> List[Dict[str, str]]:
+        """Return bounded recent chat turns (oldest->newest) for a session from DynamoDB."""
+        limit = max(1, min(limit, 40))
+        rows = list(reversed(self._query_items(
+            Key("PK").eq(self.pk) & Key("SK").begins_with(f"CHAT#{session_id}#"),
+            scan_forward=False,
+            limit=limit,
+        )))
+        return [{"role": str(r.get("role", "")), "content": str(r.get("content", ""))} for r in rows]
+
+    def append_chat_turns(self, session_id: str, turns: List[Dict[str, str]]) -> None:
+        """Persist chat turns under SK=CHAT#<session_id>#<ts_iso>#<idx>."""
+        if not turns:
+            return
+        now_utc = datetime.now(timezone.utc)
+        items: List[Dict[str, Any]] = []
+        for idx, turn in enumerate(turns):
+            ts_iso = (now_utc + timedelta(microseconds=idx)).isoformat()
+            items.append({
+                "PK": self.pk,
+                "SK": f"CHAT#{session_id}#{ts_iso}#{idx:02d}",
+                "session_id": session_id,
+                "role": str(turn["role"]),
+                "content": str(turn["content"]),
+                "created_at_utc": ts_iso,
+            })
+        self._batch_write_items(items)
+
+    def get_coach_insight(self, date_ist: str, cycle: str = "daily") -> Optional[Dict[str, Any]]:
+        """Fetch persisted daily coach insight for an IST date and cycle."""
+        resp = self.table.get_item(Key={"PK": self.pk, "SK": f"INSIGHT#{date_ist}#{cycle}"})
+        raw = resp.get("Item")
+        if not raw:
+            return None
+        data = _from_dynamodb(raw)
+        payload = data.get("payload")
+        return dict(payload) if isinstance(payload, dict) else None
+
+    def save_coach_insight(self, date_ist: str, insight: Dict[str, Any], cycle: str = "daily") -> None:
+        """Persist daily coach insight under SK=INSIGHT#<date_ist>#<cycle>."""
+        item = {
+            "PK": self.pk,
+            "SK": f"INSIGHT#{date_ist}#{cycle}",
+            "date_ist": date_ist,
+            "cycle": cycle,
+            "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "payload": insight,
+        }
+        self.table.put_item(Item=_to_dynamodb(item))

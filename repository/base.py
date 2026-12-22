@@ -117,3 +117,19 @@ class HealthRepository(Protocol):
     def record_import_job(self, job: ImportJobRecord) -> None: ...
 
     def get_import_job(self, import_id: str) -> Optional[ImportJobRecord]: ...
+
+    def get_chat_history(
+        self, session_id: str, limit: int = 12
+    ) -> List[Dict[str, str]]: ...
+
+    def append_chat_turns(
+        self, session_id: str, turns: List[Dict[str, str]]
+    ) -> None: ...
+
+    def get_coach_insight(
+        self, date_ist: str, cycle: str = "daily"
+    ) -> Optional[Dict[str, Any]]: ...
+
+    def save_coach_insight(
+        self, date_ist: str, insight: Dict[str, Any], cycle: str = "daily"
+    ) -> None: ...

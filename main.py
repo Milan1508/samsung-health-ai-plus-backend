@@ -86,10 +86,6 @@ try:
     coach = MultiAgentHealthCoach()
     sentinel = ProactiveSentinelAgent()
 
-    # In-memory multi-turn chat sliding window (last 6 turns per session_id)
-    CHAT_SESSIONS: Dict[str, List[Dict[str, str]]] = {}
-    DASHBOARD_COACH_CACHE: Dict[str, Dict[str, Any]] = {}
-
     # Serve the Samsung Health AI+ Dashboard Web UI
     @app.get("/", response_class=HTMLResponse)
     def render_dashboard_ui():
@@ -117,11 +113,13 @@ try:
         prev = rows[1] if len(rows) > 1 else latest
         latest_date = latest["date"]
 
-        if refresh or latest_date not in DASHBOARD_COACH_CACHE:
-            DASHBOARD_COACH_CACHE[latest_date] = coach.run(
+        repo = get_health_repository(user_id=user_id)
+        coach_res = None if refresh else repo.get_coach_insight(latest_date, cycle="daily")
+        if coach_res is None:
+            coach_res = coach.run(
                 prompt="Generate my personalized daily recovery insight and IST schedule."
             )
-        coach_res = DASHBOARD_COACH_CACHE[latest_date]
+            repo.save_coach_insight(latest_date, coach_res, cycle="daily")
 
         workouts_res = get_workout_history(days=14)
         stress_res = get_stress_and_cardio_trends(days=7)
@@ -266,7 +264,8 @@ try:
         if not req.query.strip():
             raise HTTPException(status_code=400, detail="Query cannot be empty")
         session_id = (req.session_id or "").strip() or str(uuid.uuid4())
-        history = CHAT_SESSIONS.get(session_id, [])
+        repo = get_health_repository(user_id=user_id)
+        history = repo.get_chat_history(session_id, limit=12)
 
         if history:
             recent_turns = "\n".join(
@@ -292,14 +291,15 @@ try:
         final_resp = result.get("final_response") or {}
         answer_text = final_resp.get("answer", "")
 
-        updated = list(history) + [
+        new_turns = [
             {"role": "user", "content": req.query},
             {"role": "assistant", "content": answer_text},
         ]
-        CHAT_SESSIONS[session_id] = updated[-12:]  # Sliding window of last 6 user+assistant turns
+        repo.append_chat_turns(session_id, new_turns)
+        updated = repo.get_chat_history(session_id, limit=12)
 
         result["session_id"] = session_id
-        result["history_turns"] = len(CHAT_SESSIONS[session_id]) // 2
+        result["history_turns"] = len(updated) // 2
         return result
 
     @app.post("/api/v1/coach")

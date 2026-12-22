@@ -335,3 +335,36 @@ def test_factory_fails_loudly_when_dynamodb_unconfigured(monkeypatch: pytest.Mon
     monkeypatch.delenv("HEALTH_USER_ID", raising=False)
     with pytest.raises(RuntimeError):
         get_health_repository()
+
+
+def test_chat_history_and_coach_insight_parity(tmp_path: Path):
+    db_path = tmp_path / "chat_test.db"
+    _seed_sqlite(db_path)
+    sqlite_repo = SQLiteHealthRepository(db_path=db_path)
+    ddb_repo = DynamoDBHealthRepository(
+        table_name="HealthStore",
+        user_id="cognito-sub-chat",
+        table=FakeDynamoDBTable(),
+        sleep_fn=lambda _: None,
+    )
+
+    for repo in (sqlite_repo, ddb_repo):
+        assert repo.get_chat_history("sess-1", limit=12) == []
+        repo.append_chat_turns("sess-1", [
+            {"role": "user", "content": "How was my sleep?"},
+            {"role": "assistant", "content": "You slept 7h 15m."},
+            {"role": "user", "content": "What about HRV?"},
+            {"role": "assistant", "content": "HRV is stable."},
+        ])
+        assert repo.get_chat_history("sess-1", limit=2) == [
+            {"role": "user", "content": "What about HRV?"},
+            {"role": "assistant", "content": "HRV is stable."},
+        ]
+        assert len(repo.get_chat_history("sess-1", limit=12)) == 4
+        assert repo.get_chat_history("sess-other", limit=12) == []
+
+        assert repo.get_coach_insight("2026-12-22", cycle="daily") is None
+        insight = {"readiness_score": 82.5, "summary": "Good recovery day"}
+        repo.save_coach_insight("2026-12-22", insight, cycle="daily")
+        assert repo.get_coach_insight("2026-12-22", cycle="daily") == insight
+        assert repo.get_coach_insight("2026-12-22", cycle="evening") is None

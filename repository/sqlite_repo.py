@@ -514,3 +514,91 @@ class SQLiteHealthRepository:
 
     def get_import_job(self, import_id: str) -> Optional[ImportJobRecord]:
         raise NotImplementedError("Import job retrieval is implemented in DynamoDBHealthRepository.")
+
+    def get_chat_history(self, session_id: str, limit: int = 12) -> List[Dict[str, str]]:
+        limit = max(1, min(limit, 40))
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS chat_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                );
+            """)
+            rows = list(reversed(conn.execute(
+                "SELECT role, content FROM chat_turns WHERE session_id = ? ORDER BY id DESC LIMIT ?;",
+                (session_id, limit),
+            ).fetchall()))
+            return [{"role": str(r["role"]), "content": str(r["content"])} for r in rows]
+        finally:
+            conn.close()
+
+    def append_chat_turns(self, session_id: str, turns: List[Dict[str, str]]) -> None:
+        if not turns:
+            return
+        now_utc = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS chat_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                );
+            """)
+            conn.executemany(
+                "INSERT INTO chat_turns (session_id, role, content, created_at_utc) VALUES (?, ?, ?, ?);",
+                [(session_id, str(t["role"]), str(t["content"]), now_utc) for t in turns],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_coach_insight(self, date_ist: str, cycle: str = "daily") -> Optional[Dict[str, Any]]:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS daily_coach_insights (
+                    date_ist TEXT NOT NULL,
+                    cycle TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (date_ist, cycle)
+                );
+            """)
+            row = conn.execute(
+                "SELECT payload_json FROM daily_coach_insights WHERE date_ist = ? AND cycle = ?;",
+                (date_ist, cycle),
+            ).fetchone()
+            return json.loads(row["payload_json"]) if row else None
+        finally:
+            conn.close()
+
+    def save_coach_insight(self, date_ist: str, insight: Dict[str, Any], cycle: str = "daily") -> None:
+        now_utc = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS daily_coach_insights (
+                    date_ist TEXT NOT NULL,
+                    cycle TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (date_ist, cycle)
+                );
+            """)
+            conn.execute(
+                "INSERT OR REPLACE INTO daily_coach_insights (date_ist, cycle, payload_json, updated_at_utc) "
+                "VALUES (?, ?, ?, ?);",
+                (date_ist, cycle, json.dumps(insight), now_utc),
+            )
+            conn.commit()
+        finally:
+            conn.close()
