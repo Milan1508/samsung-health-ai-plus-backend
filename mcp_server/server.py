@@ -7,7 +7,19 @@ Strictly adheres to read-only SQLite URI (mode=ro).
 import sys
 from pathlib import Path
 
-from fastmcp import FastMCP
+try:
+    from fastmcp import FastMCP
+except ImportError:
+    class FastMCP:  # type: ignore[no-redef]
+        """Lightweight decorator shim for serverless environments without FastMCP."""
+        def __init__(self, name: str):
+            self.name = name
+
+        def tool(self):
+            return lambda fn: fn
+
+        def run(self):
+            raise RuntimeError("FastMCP is required to run the standalone MCP server.")
 
 # Add project root to sys.path so schemas can be imported whether run directly or via module
 PROJECT_ROOT = Path(__file__).resolve().parent.parent

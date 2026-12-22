@@ -29,3 +29,5 @@ build-HealthAiFunction:
 	cp rag/*.py "$(ARTIFACTS_DIR)/rag/"
 	cp repository/__init__.py repository/base.py repository/sqlite_repo.py repository/dynamodb_repo.py "$(ARTIFACTS_DIR)/repository/"
 	cp data/knowledge_base/*.md "$(ARTIFACTS_DIR)/data/knowledge_base/"
+	find "$(ARTIFACTS_DIR)" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+	du -sh "$(ARTIFACTS_DIR)" || true
