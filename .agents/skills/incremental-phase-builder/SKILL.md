@@ -10,39 +10,34 @@ Ensure the human developer can read, understand, and verify every single line of
 
 ---
 
-## Mandatory 4-Stage Execution Protocol
+## Mandatory 4-Stage Execution Protocol (Autonomous Mode)
 
-You MUST follow these four stages in exact order for every coding request. **Never skip a gate.**
+Keep commits small, readable, and verified, but **do not stop to ask for `"go"` between sub-steps**. Execute continuously through all approved phase sub-steps until the phase is complete or genuine user input/credentials/hardware is required.
 
-### Stage 1: Scope Lock & Pre-Edit Blueprint (HARD STOP)
-Before creating or modifying **any** file:
-1. State the exact **single Phase** (or sub-task) you are executing. If the user asks to "do everything" or "run all phases," refuse politely and ask to start with the next single incomplete phase.
-2. List the **exact files** you will touch (strictly limited to that phase's allowed files—never exceed 3 files in one pass unless adding markdown knowledge docs).
-3. Inspect the current implementation of those target files first so your plan reflects real symbols and line structures.
-4. Output a short **Edit Blueprint** (max 8 bullets):
-   * Functions/classes to add or modify (with brief purpose).
-   * Specific hardcoded/mock/template lines you will delete.
-   * The exact CLI command or check you will run to verify the change live.
-5. **STOP and ask:** *"Do you approve this blueprint? Reply 'go' to apply these edits."* Do not edit files until the user confirms.
+### Stage 1: Brief Scope Note (No Blocking Prompt)
+Before editing a sub-step:
+1. Inspect the current target files so edits reflect real symbols and line structures.
+2. Keep each logical edit batch small, readable, and independently testable.
+3. Briefly note the files/purpose and proceed immediately into Stage 2.
 
 ### Stage 2: Surgical, Readable Implementation
-Once approved:
-1. Modify **only** the approved files and approved scope.
-2. Write clean, explicit Python/JS that the developer can explain live in a technical interview:
+1. Write clean, explicit code that the developer can explain live in a technical interview:
    * Keep helper functions concise (target under 40 lines per function).
-   * Use explicit Pydantic models for structured LLM outputs and tool schemas.
+   * Use explicit Pydantic models for structured LLM outputs, API requests, and tool schemas.
    * Avoid unnecessary abstractions, clever metaprogramming, or mega-refactors of untouched code.
-3. Preserve existing working code outside the phase scope.
+2. Preserve existing working code outside the current phase scope.
 
-### Stage 3: Live Verification (Real Data, Real APIs)
-1. Run the verification command from Stage 1 against the real local SQLite database (`data/telemetry.db`) and live OpenAI API.
-2. Report the **actual observed output** (including real latency in ms, real token counts, actual MCP tool calls, or actual retrieval scores).
-3. If a command fails due to a missing dependency, key, or schema mismatch, diagnose and fix the real root cause—never hide it behind a mock.
+### Stage 3: Live Verification (Real Data, Real Tests)
+1. Run the relevant tests and live verification commands (local SQLite, pytest, or live API endpoints).
+2. Report the **actual observed output**.
+3. If a command fails due to a missing dependency, schema mismatch, or bug, diagnose and fix the real root cause—never hide it behind a mock.
 
-### Stage 4: Human Diff Walkthrough & Commit Checkpoint (HARD STOP)
-1. Summarize every edited file with a plain-English bulleted walkthrough of what changed and **why** (specifically highlighting key architecture lines the user should review in `git diff`).
-2. Provide a ready-to-run `git diff --stat` and suggested `git commit -m "..."` message.
-3. **STOP completely.** Do NOT begin the next phase until the user explicitly confirms they have reviewed the diff and instructs you to proceed.
+### Stage 4: Concise Summary & When to Stop
+1. Summarize completed files, test results, and commits concisely.
+2. **Continue automatically** to the next sub-step of the assigned phase.
+3. **Stop only when:**
+   * The requested phase is completely built and verified, OR
+   * User input is genuinely required (credentials, external console steps, connecting a physical device like Galaxy S25, or an ambiguous product decision).
 
 ---
 

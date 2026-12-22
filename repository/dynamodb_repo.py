@@ -624,3 +624,22 @@ class DynamoDBHealthRepository:
         data.pop("PK", None)
         data.pop("SK", None)
         return ImportJobRecord(**data)
+
+    def record_sync_status(self, data_type: str, status_payload: Dict[str, Any]) -> None:
+        """Persist per-data-type incremental sync status metadata under SK=SYNC#<data_type>."""
+        item = dict(status_payload)
+        item["PK"] = self.pk
+        item["SK"] = f"SYNC#{data_type}"
+        item["data_type"] = data_type
+        self.table.put_item(Item=_to_dynamodb(item))
+
+    def get_sync_statuses(self) -> List[Dict[str, Any]]:
+        """Return all per-data-type sync status items for this user."""
+        rows = self._query_items(
+            Key("PK").eq(self.pk) & Key("SK").begins_with("SYNC#"),
+            scan_forward=True,
+        )
+        for r in rows:
+            r.pop("PK", None)
+            r.pop("SK", None)
+        return rows

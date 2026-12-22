@@ -1,0 +1,118 @@
+"""
+tests/test_sync_batches.py
+Tests for Phase 2 backend incremental sync endpoints:
+POST /api/v1/sync/batches and GET /api/v1/sync/status.
+"""
+
+from typing import Any, Dict
+
+import pytest
+from fastapi.testclient import TestClient
+
+import cloud.api_lambda as api_module
+from repository import DynamoDBHealthRepository
+from tests.test_repository_contract import FakeDynamoDBTable
+
+
+def _make_auth_client(sub: str | None = "sub-milan-1") -> TestClient:
+    if sub is None:
+        return TestClient(api_module.app)
+
+    aws_event = {"requestContext": {"authorizer": {"jwt": {"claims": {"sub": sub}}}}}
+
+    async def asgi_wrapper(scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            scope = dict(scope)
+            scope["aws.event"] = aws_event
+        await api_module.app(scope, receive, send)
+
+    return TestClient(asgi_wrapper)
+
+
+def test_sync_batches_upsert_idempotency_delete_and_status(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AUTH_MODE", "cognito")
+    monkeypatch.setenv("ALLOWED_COGNITO_SUB", "sub-milan-1")
+
+    fake_table = FakeDynamoDBTable()
+    ddb_repo = DynamoDBHealthRepository(
+        table_name="HealthStore", user_id="sub-milan-1", table=fake_table, sleep_fn=lambda _: None
+    )
+    monkeypatch.setattr(api_module, "get_health_repository", lambda user_id=None: ddb_repo)
+
+    unauth = _make_auth_client(sub=None)
+    assert unauth.post("/api/v1/sync/batches", json={}).status_code == 401
+    assert unauth.get("/api/v1/sync/status").status_code == 401
+
+    client = _make_auth_client("sub-milan-1")
+    batch = {
+        "sync_run_id": "run-1",
+        "batch_id": "batch-1",
+        "data_type": "EXERCISE",
+        "window_start_utc": "2026-12-22T00:00:00Z",
+        "window_end_utc": "2026-12-22T08:00:00Z",
+        "items": [
+            {
+                "operation": "UPSERT",
+                "source_data_type": "EXERCISE",
+                "source_record_id": "sdk-ex-1",
+                "change_time_utc": "2026-12-22T02:30:00Z",
+                "event_time_utc": "2026-12-22T01:45:00Z",
+                "date_ist": "2026-12-22",
+                "payload": {
+                    "date_ist": "2026-12-22", "start_time_ist": "2026-12-22 07:15:00",
+                    "exercise_name": "Running", "duration_min": 35.0, "calories": 320.0,
+                    "distance_m": 5200.0, "mean_hr": 148.0, "max_hr": 168.0,
+                    "vo2_max": 0.0, "recovery_hr_drop_1min": 25.0,
+                },
+            }
+        ],
+    }
+
+    r1 = client.post("/api/v1/sync/batches", json=batch)
+    assert r1.status_code == 200 and r1.json()["accepted_count"] == 1 and r1.json()["committed"] is True
+    # Duplicate replay -> still 1 workout
+    r2 = client.post("/api/v1/sync/batches", json=batch)
+    assert r2.status_code == 200
+    assert ddb_repo.get_workout_history(14).total_workouts == 1
+
+    # DELETE removes payload and excludes workout from reads
+    del_batch = dict(batch, batch_id="batch-2", items=[{
+        "operation": "DELETE",
+        "source_data_type": "EXERCISE",
+        "source_record_id": "sdk-ex-1",
+        "change_time_utc": "2026-12-22T07:00:00Z",
+    }])
+    r3 = client.post("/api/v1/sync/batches", json=del_batch)
+    assert r3.status_code == 200 and r3.json()["deleted_count"] == 1
+    assert ddb_repo.get_workout_history(14).total_workouts == 0
+
+    status_resp = client.get("/api/v1/sync/status")
+    assert status_resp.status_code == 200
+    statuses = status_resp.json()["statuses"]
+    assert len(statuses) == 1 and statuses[0]["data_type"] == "EXERCISE" and statuses[0]["last_deleted_count"] == 1
+
+
+def test_sync_batches_rejects_disallowed_type_extra_keys_and_oversized(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AUTH_MODE", "cognito")
+    monkeypatch.setenv("ALLOWED_COGNITO_SUB", "sub-milan-1")
+    fake_table = FakeDynamoDBTable()
+    ddb_repo = DynamoDBHealthRepository(
+        table_name="HealthStore", user_id="sub-milan-1", table=fake_table, sleep_fn=lambda _: None
+    )
+    monkeypatch.setattr(api_module, "get_health_repository", lambda user_id=None: ddb_repo)
+    client = _make_auth_client("sub-milan-1")
+
+    base = {
+        "sync_run_id": "run-x", "batch_id": "b-x",
+        "window_start_utc": "2026-12-22T00:00:00Z", "window_end_utc": "2026-12-22T01:00:00Z",
+    }
+    # Disallowed data_type
+    assert client.post("/api/v1/sync/batches", json={**base, "data_type": "ARBITRARY", "items": []}).status_code == 400
+    # Client-supplied PK forbidden by Pydantic extra="forbid"
+    assert client.post("/api/v1/sync/batches", json={**base, "data_type": "HEART_RATE", "PK": "USER#evil", "items": []}).status_code == 422
+    # Oversized batch
+    too_many = [
+        {"operation": "DELETE", "source_data_type": "HEART_RATE", "source_record_id": f"id-{i}", "change_time_utc": "2026-12-22T00:10:00Z"}
+        for i in range(251)
+    ]
+    assert client.post("/api/v1/sync/batches", json={**base, "data_type": "HEART_RATE", "items": too_many}).status_code == 400

@@ -169,6 +169,7 @@ Resources:
               Action:
                 - dynamodb:GetItem
                 - dynamodb:PutItem
+                - dynamodb:BatchWriteItem
                 - dynamodb:Query
               Resource:
                 - !GetAtt HealthStoreTable.Arn

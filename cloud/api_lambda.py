@@ -7,13 +7,14 @@ backed by HealthRepository without importing heavy local ML dependencies.
 
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from mangum import Mangum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -22,10 +23,50 @@ if str(PROJECT_ROOT) not in sys.path:
 from cloud.auth import require_authenticated_user
 from cloud.zip_import_handler import create_presigned_zip_upload
 from repository import DynamoDBHealthRepository, get_health_repository
+from repository.base import NormalizedHealthRecord, SourceDeleteTombstone
+
+ALLOWED_SYNC_DATA_TYPES = {
+    "ENERGY_SCORE",
+    "SLEEP",
+    "BLOOD_OXYGEN",
+    "SKIN_TEMPERATURE",
+    "EXERCISE",
+    "HEART_RATE",
+    "STEPS",
+    "ACTIVITY_SUMMARY",
+    "SLEEP_GOAL",
+    "STEPS_GOAL",
+}
+MAX_SYNC_BATCH_ITEMS = 250
 
 
 class ImportUploadRequest(BaseModel):
     filename: str = Field(default="samsung_health_export.zip")
+
+
+class SyncBatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["UPSERT", "DELETE"]
+    source_system: Literal["SAMSUNG_HEALTH_DATA_SDK"] = "SAMSUNG_HEALTH_DATA_SDK"
+    source_data_type: str
+    source_record_id: str = Field(min_length=1, max_length=256)
+    change_time_utc: str = Field(min_length=1)
+    event_time_utc: Optional[str] = None
+    date_ist: Optional[str] = None
+    source_device_id: Optional[str] = None
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SyncBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sync_run_id: str = Field(min_length=1)
+    batch_id: str = Field(min_length=1)
+    data_type: str
+    window_start_utc: str
+    window_end_utc: str
+    items: List[SyncBatchItem]
 
 
 app = FastAPI(
@@ -166,6 +207,96 @@ def get_zip_import_status(
     if job is None:
         raise HTTPException(status_code=404, detail=f"Import job '{import_id}' not found.")
     return job.model_dump()
+
+
+@app.post("/api/v1/sync/batches")
+def ingest_sync_batch(
+    req: SyncBatchRequest,
+    user_id: str = Depends(require_authenticated_user),
+):
+    """Idempotently ingest a bounded batch of Samsung Health SDK UPSERT/DELETE changes."""
+    dtype = req.data_type.strip().upper()
+    if dtype not in ALLOWED_SYNC_DATA_TYPES:
+        raise HTTPException(status_code=400, detail=f"Unsupported sync data_type: {req.data_type}")
+    if len(req.items) > MAX_SYNC_BATCH_ITEMS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch exceeds max allowed size ({MAX_SYNC_BATCH_ITEMS} items).",
+        )
+
+    repo = get_health_repository(user_id=user_id)
+    if not isinstance(repo, DynamoDBHealthRepository):
+        raise HTTPException(
+            status_code=400,
+            detail="Incremental sync batches require HEALTH_REPOSITORY=dynamodb.",
+        )
+
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    upserts: List[NormalizedHealthRecord] = []
+    deletes: List[SourceDeleteTombstone] = []
+
+    for it in req.items:
+        item_type = it.source_data_type.strip().upper()
+        if item_type != dtype:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Item source_data_type '{item_type}' does not match batch data_type '{dtype}'.",
+            )
+        if it.operation == "UPSERT":
+            evt = it.event_time_utc or it.change_time_utc
+            upserts.append(NormalizedHealthRecord(
+                source_system="SAMSUNG_HEALTH_DATA_SDK",
+                source_data_type=dtype,
+                source_record_id=it.source_record_id,
+                event_time_utc=evt,
+                change_time_utc=it.change_time_utc,
+                date_ist=it.date_ist or evt[:10],
+                source_device_id=it.source_device_id,
+                payload=it.payload,
+            ))
+        else:
+            deletes.append(SourceDeleteTombstone(
+                source_data_type=dtype,
+                source_record_id=it.source_record_id,
+                change_time_utc=it.change_time_utc,
+                deleted_at_utc=now_utc,
+            ))
+
+    up_res = repo.upsert_source_records(upserts) if upserts else None
+    del_res = repo.delete_source_records(deletes) if deletes else None
+    accepted = up_res.accepted_count if up_res else 0
+    deleted = del_res.deleted_count if del_res else 0
+
+    repo.record_sync_status(dtype, {
+        "sync_run_id": req.sync_run_id,
+        "last_batch_id": req.batch_id,
+        "window_start_utc": req.window_start_utc,
+        "window_end_utc": req.window_end_utc,
+        "last_sync_utc": now_utc,
+        "last_accepted_count": accepted,
+        "last_deleted_count": deleted,
+        "status": "OK",
+    })
+    return {
+        "batch_id": req.batch_id,
+        "data_type": dtype,
+        "accepted_count": accepted,
+        "deleted_count": deleted,
+        "rejected_count": 0,
+        "committed": True,
+    }
+
+
+@app.get("/api/v1/sync/status")
+def get_sync_status(user_id: str = Depends(require_authenticated_user)):
+    """Return per-data-type incremental sync watermarks and latest batch counts."""
+    repo = get_health_repository(user_id=user_id)
+    if not isinstance(repo, DynamoDBHealthRepository):
+        raise HTTPException(
+            status_code=400,
+            detail="Sync status requires HEALTH_REPOSITORY=dynamodb.",
+        )
+    return {"statuses": repo.get_sync_statuses()}
 
 
 lambda_handler = Mangum(app, lifespan="off")
