@@ -36,6 +36,7 @@ def build_chat_llm(
     temperature: float = 0.0,
     tools: Optional[List[Any]] = None,
     structured_schema: Optional[Any] = None,
+    max_tokens_override: Optional[int] = None,
 ) -> Tuple[Any, str]:
     """Build an OpenAI/OpenRouter ChatOpenAI runnable with automatic multi-key fallback (up to 3 keys)."""
     load_dotenv(PROJECT_ROOT / ".env", override=False)
@@ -52,15 +53,15 @@ def build_chat_llm(
     default_model = "gpt-4o" if tier == "reasoning" else "gpt-4o-mini"
     model_name = os.environ.get(env_key, default_model).strip()
     if is_openrouter and "/" not in model_name:
-        model_name = "baidu/ernie-5.5-flash-preview:free"
+        model_name = "meta-llama/llama-3.3-70b-instruct:free"
 
     clients: List[Any] = []
     for api_key in api_keys:
         kwargs: Dict[str, Any] = {
             "api_key": api_key,
             "temperature": temperature,
-            "max_tokens": 2000 if tier == "reasoning" else 900,
-            "timeout": 12 if is_openrouter else 30,
+            "max_tokens": max_tokens_override or (1600 if tier == "reasoning" else 800),
+            "timeout": 10 if is_openrouter else 30,
             "max_retries": 0 if len(api_keys) > 1 else 1,
         }
         if base_url:
@@ -74,7 +75,7 @@ def build_chat_llm(
                 "reasoning": {"enabled": False},
                 "models": [
                     model_name,
-                    "particle-ai/particle-1:free",
+                    "google/gemma-3-27b-it:free",
                     "openrouter/free",
                 ],
             }

@@ -177,7 +177,9 @@ class BiometricAgentGraph:
         self.tools = _build_mcp_tools()
         self.tools_by_name = {t.name: t for t in self.tools}
 
-        self.fast_llm, self.fast_model_name = build_chat_llm(tier="fast", temperature=0.0)
+        self.fast_llm, self.fast_model_name = build_chat_llm(
+            tier="fast", temperature=0.0, max_tokens_override=80
+        )
         self.fast_tools_llm, _ = build_chat_llm(tier="fast", temperature=0.0, tools=self.tools)
         self.reasoning_tools_llm, self.reasoning_model_name = build_chat_llm(
             tier="reasoning", temperature=0.2, tools=self.tools
@@ -237,12 +239,19 @@ class BiometricAgentGraph:
         if text.startswith("```"):
             lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
             text = "\n".join(lines).strip()
-        valid_routes = {"FAST_LOOKUP", "DEEP_REASONING", "OUT_OF_SCOPE_CLINICAL"}
+        valid_routes = ("FAST_LOOKUP", "DEEP_REASONING", "OUT_OF_SCOPE_CLINICAL")
         cleaned_label = text.strip('"\' \n\t')
         if cleaned_label in valid_routes:
             parsed = RouteDecision(intent=cleaned_label, rationale="Classified by router model")
         else:
-            parsed = RouteDecision.model_validate_json(text)
+            try:
+                parsed = RouteDecision.model_validate_json(text)
+            except Exception:
+                matched = next((r for r in valid_routes if r in text), None)
+                if matched:
+                    parsed = RouteDecision(intent=matched, rationale="Classified by router model")
+                else:
+                    raise ValueError(f"Invalid RouteDecision output: {text[:120]}")
         in_tok, out_tok = _extract_usage(raw_msg)
         tier = "REASONING_MODEL" if parsed.intent == "DEEP_REASONING" else "FAST_MODEL"
         model_name = self.reasoning_model_name if tier == "REASONING_MODEL" else self.fast_model_name
@@ -295,6 +304,7 @@ class BiometricAgentGraph:
             self.reasoning_tools_llm,
             [SystemMessage(content=system_prompt), HumanMessage(content=state["scrubbed_query"])],
             self.tools_by_name,
+            max_iters=3,
         )
         return {
             "raw_answer": answer,
