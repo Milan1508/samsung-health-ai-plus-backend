@@ -55,36 +55,37 @@ def build_chat_llm(
     if is_openrouter and "/" not in model_name:
         model_name = "google/gemma-4-31b-it:free"
 
+    model_priority = [model_name]
+    if is_openrouter:
+        for fallback_model in ("google/gemma-4-26b-a4b-it:free", "nvidia/nemotron-3.5-lightning:free"):
+            if fallback_model not in model_priority:
+                model_priority.append(fallback_model)
+
+    # Rotate ALL configured API keys on the BEST model first before stepping down to a backup model.
     clients: List[Any] = []
-    for api_key in api_keys:
-        kwargs: Dict[str, Any] = {
-            "api_key": api_key,
-            "temperature": temperature,
-            "max_tokens": max_tokens_override or (1600 if tier == "reasoning" else 800),
-            "timeout": 10 if is_openrouter else 30,
-            "max_retries": 0 if len(api_keys) > 1 else 1,
-        }
-        if base_url:
-            kwargs["base_url"] = base_url
-        if is_openrouter:
-            kwargs["default_headers"] = {
-                "HTTP-Referer": "http://localhost:8000",
-                "X-Title": "Samsung Health AI Plus",
+    for candidate_model in model_priority:
+        for api_key in api_keys:
+            kwargs: Dict[str, Any] = {
+                "api_key": api_key,
+                "temperature": temperature,
+                "max_tokens": max_tokens_override or (1600 if tier == "reasoning" else 800),
+                "timeout": 10 if is_openrouter else 30,
+                "max_retries": 0 if (len(api_keys) > 1 or len(model_priority) > 1) else 1,
             }
-            kwargs["extra_body"] = {
-                "reasoning": {"enabled": False},
-                "models": [
-                    model_name,
-                    "google/gemma-4-26b-a4b-it:free",
-                    "nvidia/nemotron-3.5-lightning:free",
-                ],
-            }
-        client: Any = ChatOpenAI(model=model_name, **kwargs)
-        if tools:
-            client = client.bind_tools(tools)
-        elif structured_schema is not None:
-            client = client.with_structured_output(structured_schema, include_raw=True)
-        clients.append(client)
+            if base_url:
+                kwargs["base_url"] = base_url
+            if is_openrouter:
+                kwargs["default_headers"] = {
+                    "HTTP-Referer": "http://localhost:8000",
+                    "X-Title": "Samsung Health AI Plus",
+                }
+                kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+            client: Any = ChatOpenAI(model=candidate_model, **kwargs)
+            if tools:
+                client = client.bind_tools(tools)
+            elif structured_schema is not None:
+                client = client.with_structured_output(structured_schema, include_raw=True)
+            clients.append(client)
 
     runnable = clients[0].with_fallbacks(clients[1:]) if len(clients) > 1 else clients[0]
     return runnable, model_name
