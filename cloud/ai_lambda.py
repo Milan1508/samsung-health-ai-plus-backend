@@ -52,8 +52,9 @@ class SentinelReplyRequest(BaseModel):
 _AI_SERVICES: Optional[Tuple[Any, Any, Any]] = None
 
 
-def _get_ai_services() -> Tuple[Any, Any, Any]:
+def _get_ai_services(user_id: str) -> Tuple[Any, Any, Any]:
     """Lazily initialize AI graphs once per Lambda execution environment."""
+    os.environ["HEALTH_USER_ID"] = user_id
     global _AI_SERVICES
     if _AI_SERVICES is None:
         from agent.graph import BiometricAgentGraph
@@ -171,7 +172,7 @@ def get_dashboard_summary(
     latest_date = rows[0]["date"]
     coach_res = None if refresh else repo.get_coach_insight(latest_date, cycle="daily")
     if coach_res is None:
-        _, coach, _ = _get_ai_services()
+        _, coach, _ = _get_ai_services(user_id)
         coach_res = coach.run(
             prompt="Generate my personalized daily recovery insight and IST schedule."
         )
@@ -198,7 +199,7 @@ def process_query(
     else:
         prompt = req.query
 
-    agent, _, _ = _get_ai_services()
+    agent, _, _ = _get_ai_services(user_id)
     try:
         result = agent.run(prompt)
     except Exception as exc:
@@ -226,7 +227,7 @@ def run_multi_agent_coach(
     req: CoachRequest,
     user_id: str = Depends(require_authenticated_user),
 ):
-    _, coach, _ = _get_ai_services()
+    _, coach, _ = _get_ai_services(user_id)
     return coach.run(
         prompt=req.prompt,
         user_goals={
@@ -241,7 +242,7 @@ def run_multi_agent_coach(
 
 @app.get("/api/v1/sentinel/checkin")
 def get_proactive_checkin(user_id: str = Depends(require_authenticated_user)):
-    _, _, sentinel = _get_ai_services()
+    _, _, sentinel = _get_ai_services(user_id)
     return sentinel.evaluate_daily_status()
 
 
@@ -252,7 +253,7 @@ def reply_to_sentinel(
 ):
     if not req.user_reply.strip():
         raise HTTPException(status_code=400, detail="User reply cannot be empty")
-    _, _, sentinel = _get_ai_services()
+    _, _, sentinel = _get_ai_services(user_id)
     target_date = req.date
     if not target_date:
         latest = sentinel.get_latest_telemetry()

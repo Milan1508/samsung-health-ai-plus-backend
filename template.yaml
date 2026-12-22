@@ -266,6 +266,7 @@ Resources:
         Variables:
           HEALTH_REPOSITORY: dynamodb
           DYNAMODB_TABLE: !Ref HealthStoreTable
+          HEALTH_USER_ID: !Ref AllowedCognitoSub
           AUTH_MODE: cognito
           ALLOWED_COGNITO_SUB: !Ref AllowedCognitoSub
           CORS_ALLOWED_ORIGINS: !Join [",", !Ref CorsAllowedOrigins]

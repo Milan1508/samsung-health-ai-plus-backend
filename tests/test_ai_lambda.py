@@ -103,7 +103,7 @@ def test_ai_lambda_persistent_chat_and_dashboard_cache(monkeypatch: pytest.Monke
 
     stub_agent, stub_coach, stub_sentinel = _StubAgent(), _StubCoach(), _StubSentinel()
     monkeypatch.setattr(ai_module, "get_health_repository", lambda user_id=None: ddb_repo)
-    monkeypatch.setattr(ai_module, "_get_ai_services", lambda: (stub_agent, stub_coach, stub_sentinel))
+    monkeypatch.setattr(ai_module, "_get_ai_services", lambda uid: (stub_agent, stub_coach, stub_sentinel))
     client = _make_auth_client("sub-milan-1")
 
     # Dashboard caches coach result across calls; refresh=true recomputes
