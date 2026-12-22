@@ -229,8 +229,16 @@ class BiometricAgentGraph:
             SystemMessage(content=system_prompt),
             HumanMessage(content=state["scrubbed_query"]),
         ])
-        parsed: RouteDecision = raw_result["parsed"]
-        in_tok, out_tok = _extract_usage(raw_result["raw"])
+        raw_msg = raw_result["raw"]
+        parsed: Optional[RouteDecision] = raw_result.get("parsed")
+        if parsed is None:
+            text = (raw_msg.content if isinstance(raw_msg.content, str) else "").strip().strip('"\'')
+            valid_routes = {"FAST_LOOKUP", "DEEP_REASONING", "OUT_OF_SCOPE_CLINICAL"}
+            if text in valid_routes:
+                parsed = RouteDecision(intent=text, rationale="Classified by router model")
+            else:
+                raise raw_result.get("parsing_error") or ValueError(f"Invalid RouteDecision output: {text[:120]}")
+        in_tok, out_tok = _extract_usage(raw_msg)
         tier = "REASONING_MODEL" if parsed.intent == "DEEP_REASONING" else "FAST_MODEL"
         model_name = self.reasoning_model_name if tier == "REASONING_MODEL" else self.fast_model_name
         return {

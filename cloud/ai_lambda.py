@@ -189,9 +189,18 @@ def get_dashboard_summary(
     coach_res = None if refresh else repo.get_coach_insight(latest_date, cycle="daily")
     if coach_res is None:
         _, coach, _ = _get_ai_services(user_id)
-        coach_res = coach.run(
-            prompt="Generate my personalized daily recovery insight and IST schedule."
-        )
+        try:
+            coach_res = coach.run(
+                prompt="Generate my personalized daily recovery insight and IST schedule."
+            )
+        except Exception as exc:
+            msg = str(exc)
+            if "429" in msg or "RateLimitError" in type(exc).__name__:
+                raise HTTPException(
+                    status_code=429,
+                    detail="AI provider is temporarily rate limited. Please retry shortly.",
+                ) from exc
+            raise
         repo.save_coach_insight(latest_date, coach_res, cycle="daily")
     return _build_dashboard_payload(total_days, rows, coach_res, repo)
 
@@ -244,16 +253,25 @@ def run_multi_agent_coach(
     user_id: str = Depends(require_authenticated_user),
 ):
     _, coach, _ = _get_ai_services(user_id)
-    return coach.run(
-        prompt=req.prompt,
-        user_goals={
-            "bedtime_target": req.bedtime_target,
-            "wake_target": req.wake_target,
-            "workout_preference": req.workout_preference,
-            "caffeine_habit": req.caffeine_habit,
-            "meal_fasting_hours": req.meal_fasting_hours,
-        },
-    )
+    try:
+        return coach.run(
+            prompt=req.prompt,
+            user_goals={
+                "bedtime_target": req.bedtime_target,
+                "wake_target": req.wake_target,
+                "workout_preference": req.workout_preference,
+                "caffeine_habit": req.caffeine_habit,
+                "meal_fasting_hours": req.meal_fasting_hours,
+            },
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if "429" in msg or "RateLimitError" in type(exc).__name__:
+            raise HTTPException(
+                status_code=429,
+                detail="AI provider is temporarily rate limited. Please retry shortly.",
+            ) from exc
+        raise
 
 
 @app.get("/api/v1/sentinel/checkin")
