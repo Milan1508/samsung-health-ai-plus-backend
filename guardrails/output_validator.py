@@ -53,11 +53,20 @@ def build_chat_llm(
     default_model = "gpt-4o" if tier == "reasoning" else "gpt-4o-mini"
     model_name = os.environ.get(env_key, default_model).strip()
     if is_openrouter and "/" not in model_name:
-        model_name = "google/gemma-4-31b-it:free"
+        model_name = (
+            "google/gemma-4-31b-it:free"
+            if tier == "reasoning"
+            else "google/gemma-4-26b-a4b-it:free"
+        )
 
     model_priority = [model_name]
     if is_openrouter:
-        for fallback_model in ("google/gemma-4-26b-a4b-it:free", "nvidia/nemotron-3.5-lightning:free"):
+        backups = (
+            ("z-ai/glm-5.3:free", "google/gemma-4-26b-a4b-it:free")
+            if tier == "reasoning"
+            else ("google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-lightning:free")
+        )
+        for fallback_model in backups:
             if fallback_model not in model_priority:
                 model_priority.append(fallback_model)
 
@@ -69,7 +78,7 @@ def build_chat_llm(
                 "api_key": api_key,
                 "temperature": temperature,
                 "max_tokens": max_tokens_override or (1600 if tier == "reasoning" else 800),
-                "timeout": 10 if is_openrouter else 30,
+                "timeout": 18 if (is_openrouter and tier == "reasoning") else (10 if is_openrouter else 30),
                 "max_retries": 0 if (len(api_keys) > 1 or len(model_priority) > 1) else 1,
             }
             if base_url:
@@ -79,7 +88,7 @@ def build_chat_llm(
                     "HTTP-Referer": "http://localhost:8000",
                     "X-Title": "Samsung Health AI Plus",
                 }
-                kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+                kwargs["extra_body"] = {"reasoning": {"enabled": tier == "reasoning"}}
             client: Any = ChatOpenAI(model=candidate_model, **kwargs)
             if tools:
                 client = client.bind_tools(tools)

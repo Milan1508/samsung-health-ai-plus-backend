@@ -127,6 +127,30 @@ def _extract_usage(message: Any) -> Tuple[int, int]:
     return int(token_usage.get("prompt_tokens", 0)), int(token_usage.get("completion_tokens", 0))
 
 
+def _build_ist_time_context(now: datetime) -> str:
+    """Compute exact future IST sleep-cycle wake times & caffeine cutoffs in Python (zero LLM clock math)."""
+    onset = now + timedelta(minutes=15)
+    cycle_lines = []
+    for cycles in (3, 4, 5):
+        wake = onset + timedelta(minutes=90 * cycles)
+        hrs = cycles * 1.5
+        cycle_lines.append(f"  - Sleep ~{onset.strftime('%H:%M')} -> Wake {wake.strftime('%Y-%m-%d %H:%M IST')} ({hrs:.1f}h / {cycles} cycles)")
+    late_night_note = (
+        "NOTE: It is after midnight (00:00-05:00 IST). When the user says 'tomorrow' for a daytime event "
+        f"(e.g. 13:30), they almost certainly mean LATER TODAY ({now.strftime('%Y-%m-%d')}), NOT the next calendar day."
+        if now.hour < 5
+        else ""
+    )
+    return (
+        f"Current local time: {now.strftime('%Y-%m-%d %H:%M IST')} ({now.strftime('%A')}).\n"
+        f"{late_night_note}\n"
+        f"STRICT RULE: NEVER recommend any bedtime, wake time, or cutoff in the past (before {now.strftime('%Y-%m-%d %H:%M IST')}).\n"
+        "Pre-calculated valid FUTURE sleep-cycle wake times (assuming 15 min to fall asleep):\n"
+        + "\n".join(cycle_lines)
+        + "\nPre-calculated caffeine cutoffs for a 22:30 IST bedtime: 12:30 IST (10h ideal), 14:30 IST (8h min), 16:30 IST (6h hard limit)."
+    )
+
+
 def _is_degenerate_output(text: str) -> bool:
     """Detect broken free-model outputs such as repeated '###' garbage strings."""
     compact = "".join(text.split())
@@ -312,7 +336,7 @@ class BiometricAgentGraph:
         }
 
     def deep_reasoning_node(self, state: GraphExecutionState) -> Dict[str, Any]:
-        now_ist = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+        time_context = _build_ist_time_context(datetime.now(IST_TZ))
         rag_results = self.retriever.retrieve(state["scrubbed_query"], top_k=3)
         rag_block = "\n\n".join(
             f"{r['citation']} ({r['section']}):\n{r['content']}" for r in rag_results
@@ -320,14 +344,13 @@ class BiometricAgentGraph:
 
         system_prompt = (
             f"You are an evidence-based wellness and recovery coach for Galaxy Watch 7 users.\n"
-            f"Current local time: {now_ist}.\n\n"
+            f"{time_context}\n\n"
             f"Instructions:\n"
             f"1. Call relevant MCP tools (sleep & goals, HRV, readiness snapshot, workouts/VO2 max, "
             f"stress/respiratory/cardio, anomalies, and recent user context) to ground your reasoning in the user's real IST metrics and goals.\n"
-            f"2. Factor in the current local time when answering time-sensitive questions (e.g., caffeine cutoffs, workouts, meals).\n"
+            f"2. Use ONLY the pre-calculated future times above or verify clock arithmetic step-by-step against Current local time.\n"
             f"3. Cite biometrics inline as [Metric: YYYY-MM-DD] and knowledge excerpts as [Source: filename].\n"
-            f"4. Verify ALL time arithmetic explicitly step-by-step (e.g., bedtime 22:30 minus 10h = 12:30 IST; minus 6h = 16:30 IST; NEVER confuse 1h before bedtime with 6h or 10h before bedtime).\n"
-            f"5. Format cleanly for a mobile screen using short headings and bullet points; avoid Markdown pipe tables. Never contradict yourself, invent missing metrics, diagnose diseases, or prescribe medication.\n\n"
+            f"4. Format cleanly for a mobile screen using short headings and bullet points; avoid Markdown pipe tables. Never contradict yourself, invent missing metrics, diagnose diseases, or prescribe medication.\n\n"
             f"Retrieved Evidence:\n{rag_block}"
         )
         answer, calls, in_tok, out_tok = _run_tool_loop(
