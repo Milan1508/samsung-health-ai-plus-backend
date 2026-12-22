@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
-from boto3.dynamodb.types import TypeDeserializer
 
 from repository import DynamoDBHealthRepository, SQLiteHealthRepository, get_health_repository
 from repository.base import (
@@ -20,12 +19,6 @@ from repository.base import (
     NormalizedHealthRecord,
     SourceDeleteTombstone,
 )
-
-_DESERIALIZER = TypeDeserializer()
-
-
-def _deserialize_item(av_map: Dict[str, Any]) -> Dict[str, Any]:
-    return {k: _DESERIALIZER.deserialize(v) for k, v in av_map.items()}
 
 
 def _eval_key_condition(expr: Any, item: Dict[str, Any]) -> bool:
@@ -61,7 +54,7 @@ class _FakeMetaClient:
                 self.fail_first_unprocessed -= 1
                 unprocessed.append(req)
                 continue
-            item = _deserialize_item(req["PutRequest"]["Item"])
+            item = dict(req["PutRequest"]["Item"])
             self.fake_table.put_item(Item=item)
         if unprocessed:
             return {"UnprocessedItems": {self.fake_table.table_name: unprocessed}}

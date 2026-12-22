@@ -14,7 +14,6 @@ from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from boto3.dynamodb.conditions import Key
-from boto3.dynamodb.types import TypeSerializer
 
 from mcp_server.schemas import (
     AnomalyDetectionResponse,
@@ -41,8 +40,6 @@ from repository.base import (
     NormalizedHealthRecord,
     SourceDeleteTombstone,
 )
-
-_SERIALIZER = TypeSerializer()
 
 
 def _to_dynamodb(value: Any) -> Any:
@@ -158,7 +155,7 @@ class DynamoDBHealthRepository:
         for idx in range(0, len(items), 25):
             chunk = items[idx : idx + 25]
             pending = [
-                {"PutRequest": {"Item": {k: _SERIALIZER.serialize(v) for k, v in _to_dynamodb(it).items()}}}
+                {"PutRequest": {"Item": _to_dynamodb(it)}}
                 for it in chunk
             ]
             request_items = {self.table_name: pending}
