@@ -59,9 +59,9 @@ def build_chat_llm(
         kwargs: Dict[str, Any] = {
             "api_key": api_key,
             "temperature": temperature,
-            "max_tokens": 3000 if tier == "reasoning" else 1500,
-            "timeout": 20 if is_openrouter else 45,
-            "max_retries": 1 if len(api_keys) > 1 else 2,
+            "max_tokens": 2000 if tier == "reasoning" else 900,
+            "timeout": 12 if is_openrouter else 30,
+            "max_retries": 0 if len(api_keys) > 1 else 1,
         }
         if base_url:
             kwargs["base_url"] = base_url
