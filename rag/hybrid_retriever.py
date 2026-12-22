@@ -9,17 +9,14 @@ Production Hybrid RAG combining:
 
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import faiss
-import numpy as np
 from pydantic import BaseModel, Field
-from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
-from sentence_transformers import CrossEncoder, SentenceTransformer
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 KB_DIR = PROJECT_ROOT / "data" / "knowledge_base"
@@ -150,6 +147,8 @@ def _load_markdown_chunks(file_path: Path, rel_label: str) -> List[DocumentChunk
 
 
 def _load_pdf_chunks(file_path: Path, rel_label: str) -> List[DocumentChunk]:
+    from pypdf import PdfReader
+
     reader = PdfReader(str(file_path))
     chunks: List[DocumentChunk] = []
     for page_idx, page in enumerate(reader.pages, start=1):
@@ -201,16 +200,48 @@ class HybridRetriever:
         kb_path: Path = KB_DIR,
         index_dir: Path = FAISS_DIR,
         rrf_k: int = 60,
+        mode: Optional[str] = None,
     ):
         self.kb_path = Path(kb_path)
         self.index_dir = Path(index_dir)
         self.rrf_k = rrf_k
-        self.embedder = SentenceTransformer(EMBEDDING_MODEL_NAME)
-        self.cross_encoder = CrossEncoder(CROSS_ENCODER_MODEL_NAME)
-        self.chunks, self.faiss_index = self._load_or_build_index()
+        self.mode = (mode or os.environ.get("RAG_MODE", "hybrid_local")).strip().lower()
+
+        if self.mode == "lite_bm25":
+            self.embedder = None
+            self.cross_encoder = None
+            self.faiss_index = None
+            self.chunks = self._load_chunks_only()
+        else:
+            import faiss
+            from sentence_transformers import CrossEncoder, SentenceTransformer
+
+            self._faiss = faiss
+            self.embedder = SentenceTransformer(EMBEDDING_MODEL_NAME)
+            self.cross_encoder = CrossEncoder(CROSS_ENCODER_MODEL_NAME)
+            self.chunks, self.faiss_index = self._load_or_build_index()
+
         self.bm25 = BM25Okapi([_tokenize(c.text) for c in self.chunks])
 
-    def _load_or_build_index(self) -> Tuple[List[DocumentChunk], faiss.IndexFlatIP]:
+    def _load_chunks_only(self) -> List[DocumentChunk]:
+        chunks_path = self.index_dir / "chunks.json"
+        if chunks_path.exists():
+            raw_chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+            if raw_chunks:
+                return [DocumentChunk(**item) for item in raw_chunks]
+        if not self.kb_path.exists():
+            raise FileNotFoundError(
+                f"Neither {chunks_path} nor {self.kb_path} found (required for RAG_MODE=lite_bm25)."
+            )
+        chunks: List[DocumentChunk] = []
+        for md_path in sorted(p for p in self.kb_path.rglob("*.md") if p.is_file()):
+            rel_label = md_path.relative_to(self.kb_path).as_posix()
+            chunks.extend(_load_markdown_chunks(md_path, rel_label))
+        if not chunks:
+            raise RuntimeError(f"No markdown chunks found in {self.kb_path} for RAG_MODE=lite_bm25.")
+        return chunks
+
+    def _load_or_build_index(self) -> Tuple[List[DocumentChunk], Any]:
         kb_hash = _compute_kb_hash(self.kb_path)
         index_path = self.index_dir / "index.faiss"
         chunks_path = self.index_dir / "chunks.json"
@@ -221,7 +252,7 @@ class HybridRetriever:
             if manifest.get("kb_hash") == kb_hash:
                 raw_chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
                 chunks = [DocumentChunk(**item) for item in raw_chunks]
-                index = faiss.read_index(str(index_path))
+                index = self._faiss.read_index(str(index_path))
                 return chunks, index
 
         chunks = _load_and_chunk_knowledge_base(self.kb_path)
@@ -230,11 +261,11 @@ class HybridRetriever:
             normalize_embeddings=True,
             convert_to_numpy=True,
         ).astype("float32")
-        index = faiss.IndexFlatIP(vectors.shape[1])
+        index = self._faiss.IndexFlatIP(vectors.shape[1])
         index.add(vectors)
 
         self.index_dir.mkdir(parents=True, exist_ok=True)
-        faiss.write_index(index, str(index_path))
+        self._faiss.write_index(index, str(index_path))
         chunks_path.write_text(
             json.dumps([c.model_dump() for c in chunks], indent=2),
             encoding="utf-8",
@@ -247,10 +278,32 @@ class HybridRetriever:
 
     def retrieve(self, query: str, top_k: int = 3) -> List[RetrievedChunk]:
         """
-        Retrieves top-10 FAISS + top-10 BM25 candidates, fuses with RRF,
-        and cross-encoder re-ranks top-8 down to top_k.
+        Retrieves grounded knowledge-base chunks.
+        - hybrid_local: top-10 FAISS + top-10 BM25 -> RRF -> Cross-Encoder -> top_k
+        - lite_bm25: pure-Python BM25Okapi over persisted chunks.json -> top_k ($0 AWS ZIP mode)
         """
         n_chunks = len(self.chunks)
+        if self.mode == "lite_bm25":
+            bm25_scores = self.bm25.get_scores(_tokenize(query))
+            ranked_indices = sorted(
+                range(n_chunks), key=lambda idx: float(bm25_scores[idx]), reverse=True
+            )[: min(top_k, n_chunks)]
+            return [
+                RetrievedChunk(
+                    source_file=self.chunks[idx].source_file,
+                    section_header=self.chunks[idx].section_header,
+                    bm25_rank=rank,
+                    faiss_rank=None,
+                    rrf_score=round(1.0 / (self.rrf_k + rank), 5),
+                    rerank_score=round(float(bm25_scores[idx]), 4),
+                    text=self.chunks[idx].text,
+                    citation=f"[Source: {self.chunks[idx].source_file}]",
+                )
+                for rank, idx in enumerate(ranked_indices, start=1)
+            ]
+
+        import numpy as np
+
         dense_k = min(10, n_chunks)
         lexical_k = min(10, n_chunks)
 

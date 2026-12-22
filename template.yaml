@@ -21,6 +21,17 @@ Parameters:
     Default: "http://localhost:8000"
     Description: Allowed CORS origins (never '*' with credentials)
 
+  OpenAiApiKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: LLM provider API key for HealthAiFunction (optional until AI routes are used)
+
+  OpenAiBaseUrl:
+    Type: String
+    Default: ""
+    Description: Optional OpenAI-compatible base URL (e.g. OpenRouter)
+
 Globals:
   Function:
     Runtime: python3.12
@@ -239,6 +250,66 @@ Resources:
                     Value: imports/
                   - Name: suffix
                     Value: .zip
+
+  # ── 7. Lightweight $0/mo AI Lambda (ZIP, RAG_MODE=lite_bm25, no ECR) ──────
+  HealthAiFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      FunctionName: !Sub "samsung-health-ai-${EnvironmentName}"
+      CodeUri: .
+      Handler: cloud.ai_lambda.lambda_handler
+      MemorySize: 512
+      Timeout: 60
+      Environment:
+        Variables:
+          HEALTH_REPOSITORY: dynamodb
+          DYNAMODB_TABLE: !Ref HealthStoreTable
+          AUTH_MODE: cognito
+          ALLOWED_COGNITO_SUB: !Ref AllowedCognitoSub
+          CORS_ALLOWED_ORIGINS: !Join [",", !Ref CorsAllowedOrigins]
+          RAG_MODE: lite_bm25
+          OPENAI_API_KEY: !Ref OpenAiApiKey
+          OPENAI_BASE_URL: !Ref OpenAiBaseUrl
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: DynamoDBAiAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt HealthStoreTable.Arn
+                - !Sub "${HealthStoreTable.Arn}/index/GSI1"
+      Events:
+        AiDashboard:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HealthHttpApi
+            Path: /api/v1/dashboard
+            Method: GET
+        AiQuery:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HealthHttpApi
+            Path: /api/v1/query
+            Method: POST
+        AiCoach:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HealthHttpApi
+            Path: /api/v1/coach
+            Method: POST
+        AiSentinelProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HealthHttpApi
+            Path: /api/v1/sentinel/{proxy+}
+            Method: ANY
 
 Outputs:
   ApiEndpoint:

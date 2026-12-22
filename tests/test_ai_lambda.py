@@ -123,3 +123,20 @@ def test_ai_lambda_persistent_chat_and_dashboard_cache(monkeypatch: pytest.Monke
     assert q2.status_code == 200 and q2.json()["history_turns"] == 2
     assert "How did I sleep?" in stub_agent.prompts[1]
     assert "Reply #1" in stub_agent.prompts[1]
+
+
+def test_lite_bm25_retriever_uses_persisted_chunks_without_torch():
+    from rag.hybrid_retriever import HybridRetriever
+
+    retriever = HybridRetriever(mode="lite_bm25")
+    assert len(retriever.chunks) > 0
+    assert retriever.embedder is None
+    assert retriever.cross_encoder is None
+    assert retriever.faiss_index is None
+
+    results = retriever.retrieve("caffeine cutoff before bed", top_k=3)
+    assert len(results) == 3
+    assert results[0].bm25_rank == 1
+    assert results[0].faiss_rank is None
+    assert results[0].citation.startswith("[Source: ")
+
