@@ -209,6 +209,34 @@ def get_zip_import_status(
     return job.model_dump()
 
 
+PRESERVED_EXERCISE_FIELDS = (
+    "calories",
+    "distance_m",
+    "mean_hr",
+    "max_hr",
+    "min_hr",
+    "vo2_max",
+    "recovery_hr_drop_1min",
+)
+
+
+def _merge_exercise_payload(
+    existing: Optional[Dict[str, Any]], incoming: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Preserve non-zero existing workout metrics when an SDK update omits or zeroes them."""
+    if not existing:
+        return incoming
+    merged = dict(incoming)
+    for field in PRESERVED_EXERCISE_FIELDS:
+        inc_val = merged.get(field)
+        ext_val = existing.get(field)
+        inc_missing_or_zero = inc_val is None or (isinstance(inc_val, (int, float)) and float(inc_val) == 0.0)
+        ext_nonzero = isinstance(ext_val, (int, float)) and float(ext_val) > 0.0
+        if inc_missing_or_zero and ext_nonzero:
+            merged[field] = ext_val
+    return merged
+
+
 @app.post("/api/v1/sync/batches")
 def ingest_sync_batch(
     req: SyncBatchRequest,
@@ -244,6 +272,10 @@ def ingest_sync_batch(
             )
         if it.operation == "UPSERT":
             evt = it.event_time_utc or it.change_time_utc
+            payload = it.payload
+            if dtype == "EXERCISE":
+                existing_payload = repo.get_source_record_payload(dtype, it.source_record_id)
+                payload = _merge_exercise_payload(existing_payload, payload)
             upserts.append(NormalizedHealthRecord(
                 source_system="SAMSUNG_HEALTH_DATA_SDK",
                 source_data_type=dtype,
@@ -252,7 +284,7 @@ def ingest_sync_batch(
                 change_time_utc=it.change_time_utc,
                 date_ist=it.date_ist or evt[:10],
                 source_device_id=it.source_device_id,
-                payload=it.payload,
+                payload=payload,
             ))
         else:
             deletes.append(SourceDeleteTombstone(

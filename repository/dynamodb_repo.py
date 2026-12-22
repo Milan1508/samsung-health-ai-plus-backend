@@ -567,6 +567,16 @@ class DynamoDBHealthRepository:
             items.append(item)
         return self._batch_write_items(items)
 
+    def get_source_record_payload(self, data_type: str, record_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch an existing non-deleted source record payload by data type and UID."""
+        resp = self.table.get_item(Key={"PK": self.pk, "SK": f"RECORD#{data_type}#{record_id}"})
+        raw = resp.get("Item")
+        if not raw or raw.get("is_deleted"):
+            return None
+        data = _from_dynamodb(raw)
+        payload = data.get("payload")
+        return dict(payload) if isinstance(payload, dict) else None
+
     def upsert_source_records(
         self, records: List[NormalizedHealthRecord]
     ) -> BatchWriteResult:

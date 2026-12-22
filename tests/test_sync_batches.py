@@ -116,3 +116,60 @@ def test_sync_batches_rejects_disallowed_type_extra_keys_and_oversized(monkeypat
         for i in range(251)
     ]
     assert client.post("/api/v1/sync/batches", json={**base, "data_type": "HEART_RATE", "items": too_many}).status_code == 400
+
+
+def test_sync_exercise_merge_preserves_existing_nonzero_fields(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AUTH_MODE", "cognito")
+    monkeypatch.setenv("ALLOWED_COGNITO_SUB", "sub-milan-1")
+    fake_table = FakeDynamoDBTable()
+    ddb_repo = DynamoDBHealthRepository(
+        table_name="HealthStore", user_id="sub-milan-1", table=fake_table, sleep_fn=lambda _: None
+    )
+    monkeypatch.setattr(api_module, "get_health_repository", lambda user_id=None: ddb_repo)
+    client = _make_auth_client("sub-milan-1")
+
+    # Seed richer ZIP-style workout
+    base = {
+        "sync_run_id": "run-m1", "batch_id": "b-m1", "data_type": "EXERCISE",
+        "window_start_utc": "2026-12-22T00:00:00Z", "window_end_utc": "2026-12-22T08:00:00Z",
+    }
+    assert client.post("/api/v1/sync/batches", json={
+        **base,
+        "items": [{
+            "operation": "UPSERT", "source_data_type": "EXERCISE", "source_record_id": "uid-1",
+            "change_time_utc": "2026-12-22T02:00:00Z", "event_time_utc": "2026-12-22T01:00:00Z",
+            "date_ist": "2026-12-22",
+            "payload": {
+                "date_ist": "2026-12-22", "start_time_ist": "2026-12-22 06:30:00",
+                "exercise_name": "Running", "duration_min": 40.0, "calories": 420.5,
+                "distance_m": 6500.0, "mean_hr": 152.0, "max_hr": 176.0, "min_hr": 110.0,
+                "vo2_max": 46.8, "recovery_hr_drop_1min": 29.0,
+            },
+        }],
+    }).status_code == 200
+
+    # Incoming SDK update with real calories/hr, zero distance_m, omitted vo2_max/recovery
+    assert client.post("/api/v1/sync/batches", json={
+        **base,
+        "batch_id": "b-m2",
+        "items": [{
+            "operation": "UPSERT", "source_data_type": "EXERCISE", "source_record_id": "uid-1",
+            "change_time_utc": "2026-12-22T03:00:00Z", "event_time_utc": "2026-12-22T01:00:00Z",
+            "date_ist": "2026-12-22",
+            "payload": {
+                "date_ist": "2026-12-22", "start_time_ist": "2026-12-22 06:30:00",
+                "exercise_name": "Running", "duration_min": 41.0, "calories": 430.0,
+                "distance_m": 0.0, "mean_hr": 153.0, "max_hr": 176.0,
+            },
+        }],
+    }).status_code == 200
+
+    saved = ddb_repo.get_source_record_payload("EXERCISE", "uid-1")
+    assert saved is not None
+    assert saved["duration_min"] == 41.0
+    assert saved["calories"] == 430.0
+    assert saved["distance_m"] == 6500.0
+    assert saved["mean_hr"] == 153.0
+    assert saved["min_hr"] == 110.0
+    assert saved["vo2_max"] == 46.8
+    assert saved["recovery_hr_drop_1min"] == 29.0
