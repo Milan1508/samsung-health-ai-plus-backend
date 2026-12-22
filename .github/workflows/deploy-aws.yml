@@ -42,7 +42,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r cloud/requirements-lambda.txt pytest
+          pip install -r cloud/requirements-lambda.txt pytest httpx2
 
       - name: Run unit & contract tests
         run: python -m pytest tests/ -v --tb=short
@@ -62,6 +62,10 @@ jobs:
       - name: SAM deploy (${{ inputs.environment || 'dev' }})
         run: |
           ENV_NAME="${{ inputs.environment || 'dev' }}"
+          PARAM_OVERRIDES="EnvironmentName=${ENV_NAME}"
+          if [ -n "${{ vars.ALLOWED_COGNITO_SUB }}" ]; then
+            PARAM_OVERRIDES="${PARAM_OVERRIDES} AllowedCognitoSub=${{ vars.ALLOWED_COGNITO_SUB }}"
+          fi
           sam deploy \
             --stack-name "samsung-health-ai-plus-${ENV_NAME}" \
             --region ap-south-1 \
@@ -70,9 +74,7 @@ jobs:
             --s3-prefix "samsung-health-ai-plus" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
-            --parameter-overrides \
-              EnvironmentName="${ENV_NAME}" \
-              AllowedCognitoSub="${{ vars.ALLOWED_COGNITO_SUB || '' }}"
+            --parameter-overrides ${PARAM_OVERRIDES}
 
       - name: Print stack outputs
         run: |
