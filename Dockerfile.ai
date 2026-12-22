@@ -1,0 +1,14 @@
+FROM public.ecr.aws/lambda/python:3.12
+
+COPY cloud/requirements-ai.txt ${LAMBDA_TASK_ROOT}/requirements-ai.txt
+RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements-ai.txt
+
+COPY agent ${LAMBDA_TASK_ROOT}/agent
+COPY cloud ${LAMBDA_TASK_ROOT}/cloud
+COPY guardrails ${LAMBDA_TASK_ROOT}/guardrails
+COPY mcp_server ${LAMBDA_TASK_ROOT}/mcp_server
+COPY rag ${LAMBDA_TASK_ROOT}/rag
+COPY repository ${LAMBDA_TASK_ROOT}/repository
+COPY data/faiss_index ${LAMBDA_TASK_ROOT}/data/faiss_index
+
+CMD ["cloud.ai_lambda.lambda_handler"]
