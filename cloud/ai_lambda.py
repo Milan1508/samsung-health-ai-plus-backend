@@ -16,8 +16,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from mangum import Mangum
 from pydantic import BaseModel, Field
 
@@ -153,6 +154,21 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    import traceback
+    tb_last = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
+    loc = f"{Path(tb_last.filename).name}:{tb_last.lineno}" if tb_last else "unknown"
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": type(exc).__name__,
+            "location": loc,
+            "detail": str(exc)[:300],
+        },
+    )
 
 
 @app.get("/health")
