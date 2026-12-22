@@ -76,7 +76,7 @@ def build_chat_llm(
                 "models": [
                     model_name,
                     "google/gemma-3-27b-it:free",
-                    "openrouter/free",
+                    "mistralai/mistral-small-3.1-24b-instruct:free",
                 ],
             }
         client: Any = ChatOpenAI(model=model_name, **kwargs)

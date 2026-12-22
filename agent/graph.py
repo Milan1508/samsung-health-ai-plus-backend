@@ -127,6 +127,15 @@ def _extract_usage(message: Any) -> Tuple[int, int]:
     return int(token_usage.get("prompt_tokens", 0)), int(token_usage.get("completion_tokens", 0))
 
 
+def _is_degenerate_output(text: str) -> bool:
+    """Detect broken free-model outputs such as repeated '###' garbage strings."""
+    compact = "".join(text.split())
+    if len(compact) < 16:
+        return False
+    hash_ratio = compact.count("#") / len(compact)
+    return hash_ratio > 0.4 or len(set(compact)) <= 3
+
+
 def _run_tool_loop(
     llm_with_tools: Any,
     messages: List[Any],
@@ -146,8 +155,10 @@ def _run_tool_loop(
         history.append(ai_msg)
 
         if not ai_msg.tool_calls:
-            text = ai_msg.content if isinstance(ai_msg.content, str) else json.dumps(ai_msg.content)
-            return text.strip(), executed_calls, total_in, total_out
+            text = (ai_msg.content if isinstance(ai_msg.content, str) else json.dumps(ai_msg.content)).strip()
+            if _is_degenerate_output(text):
+                raise RuntimeError("AI provider returned degenerate output. Please retry.")
+            return text, executed_calls, total_in, total_out
 
         for tc in ai_msg.tool_calls:
             name = tc["name"]
@@ -170,8 +181,10 @@ def _run_tool_loop(
         in_tok, out_tok = _extract_usage(final_msg)
         total_in += in_tok
         total_out += out_tok
-        text = final_msg.content if isinstance(final_msg.content, str) else json.dumps(final_msg.content)
-        return text.strip(), executed_calls, total_in, total_out
+        text = (final_msg.content if isinstance(final_msg.content, str) else json.dumps(final_msg.content)).strip()
+        if _is_degenerate_output(text):
+            raise RuntimeError("AI provider returned degenerate output. Please retry.")
+        return text, executed_calls, total_in, total_out
 
     raise RuntimeError(f"Tool-calling loop exceeded max_iters={max_iters} without a final response.")
 
