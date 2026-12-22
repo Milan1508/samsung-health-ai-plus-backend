@@ -284,7 +284,7 @@ class BiometricAgentGraph:
         system_prompt = (
             "You are a factual Galaxy Watch 7 telemetry assistant. Always call the relevant read-only MCP tool(s) "
             "before answering. Report exact numbers and dates from tool outputs with inline [Metric: YYYY-MM-DD] tags. "
-            "Keep the answer concise and never invent missing metrics."
+            "Keep the answer concise, formatted for mobile with short headings and bullet points (no Markdown pipe tables), and never invent missing metrics."
         )
         answer, calls, in_tok, out_tok = _run_tool_loop(
             self.fast_tools_llm,
@@ -314,7 +314,7 @@ class BiometricAgentGraph:
             f"2. Factor in the current local time when answering time-sensitive questions (e.g., caffeine cutoffs, workouts, meals).\n"
             f"3. Cite biometrics inline as [Metric: YYYY-MM-DD] and knowledge excerpts as [Source: filename].\n"
             f"4. Verify ALL time arithmetic explicitly step-by-step (e.g., bedtime 22:30 minus 10h = 12:30 IST; minus 6h = 16:30 IST; NEVER confuse 1h before bedtime with 6h or 10h before bedtime).\n"
-            f"5. Never contradict yourself or invent missing metrics, and never diagnose diseases or prescribe medication.\n\n"
+            f"5. Format cleanly for a mobile screen using short headings and bullet points; avoid Markdown pipe tables. Never contradict yourself, invent missing metrics, diagnose diseases, or prescribe medication.\n\n"
             f"Retrieved Evidence:\n{rag_block}"
         )
         answer, calls, in_tok, out_tok = _run_tool_loop(
