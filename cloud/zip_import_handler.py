@@ -50,9 +50,15 @@ def create_presigned_zip_upload(
 
     if s3_client is None:
         import boto3
+        from botocore.config import Config
 
         region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ap-south-1"
-        s3_client = boto3.client("s3", region_name=region)
+        s3_client = boto3.client(
+            "s3",
+            region_name=region,
+            endpoint_url=f"https://s3.{region}.amazonaws.com",
+            config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+        )
 
     presigned_url = s3_client.generate_presigned_url(
         ClientMethod="put_object",
@@ -164,9 +170,15 @@ def s3_import_lambda_handler(
     """AWS Lambda entrypoint triggered by S3 ObjectCreated notifications for staging ZIPs."""
     if s3_client is None:
         import boto3
+        from botocore.config import Config
 
         region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ap-south-1"
-        s3_client = boto3.client("s3", region_name=region)
+        s3_client = boto3.client(
+            "s3",
+            region_name=region,
+            endpoint_url=f"https://s3.{region}.amazonaws.com",
+            config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+        )
 
     results = []
     for record in event.get("Records", []):
