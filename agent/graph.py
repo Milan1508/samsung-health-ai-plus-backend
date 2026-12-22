@@ -132,6 +132,7 @@ def _run_tool_loop(
     messages: List[Any],
     tools_by_name: Dict[str, Any],
     max_iters: int = 5,
+    final_llm: Any = None,
 ) -> Tuple[str, List[Dict[str, Any]], int, int]:
     history = list(messages)
     executed_calls: List[Dict[str, Any]] = []
@@ -161,6 +162,17 @@ def _run_tool_loop(
             })
             history.append(ToolMessage(content=tool_out, tool_call_id=tc["id"]))
 
+    if final_llm is not None:
+        history.append(HumanMessage(
+            content="You have gathered enough telemetry data. Provide your complete, concise, well-formatted final answer now using only the tool outputs above."
+        ))
+        final_msg: AIMessage = final_llm.invoke(history)
+        in_tok, out_tok = _extract_usage(final_msg)
+        total_in += in_tok
+        total_out += out_tok
+        text = final_msg.content if isinstance(final_msg.content, str) else json.dumps(final_msg.content)
+        return text.strip(), executed_calls, total_in, total_out
+
     raise RuntimeError(f"Tool-calling loop exceeded max_iters={max_iters} without a final response.")
 
 
@@ -181,7 +193,10 @@ class BiometricAgentGraph:
             tier="fast", temperature=0.0, max_tokens_override=80
         )
         self.fast_tools_llm, _ = build_chat_llm(tier="fast", temperature=0.0, tools=self.tools)
-        self.reasoning_tools_llm, self.reasoning_model_name = build_chat_llm(
+        self.reasoning_final_llm, self.reasoning_model_name = build_chat_llm(
+            tier="reasoning", temperature=0.2
+        )
+        self.reasoning_tools_llm, _ = build_chat_llm(
             tier="reasoning", temperature=0.2, tools=self.tools
         )
         self.graph = self._build_graph()
@@ -305,6 +320,7 @@ class BiometricAgentGraph:
             [SystemMessage(content=system_prompt), HumanMessage(content=state["scrubbed_query"])],
             self.tools_by_name,
             max_iters=3,
+            final_llm=self.reasoning_final_llm,
         )
         return {
             "raw_answer": answer,
