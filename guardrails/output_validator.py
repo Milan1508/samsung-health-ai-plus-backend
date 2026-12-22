@@ -53,7 +53,7 @@ def build_chat_llm(
     default_model = "gpt-4o" if tier == "reasoning" else "gpt-4o-mini"
     model_name = os.environ.get(env_key, default_model).strip()
     if is_openrouter and "/" not in model_name:
-        model_name = "meta-llama/llama-3.3-70b-instruct:free"
+        model_name = "google/gemma-4-31b-it:free"
 
     clients: List[Any] = []
     for api_key in api_keys:
@@ -75,8 +75,8 @@ def build_chat_llm(
                 "reasoning": {"enabled": False},
                 "models": [
                     model_name,
-                    "google/gemma-3-27b-it:free",
-                    "mistralai/mistral-small-3.1-24b-instruct:free",
+                    "google/gemma-4-26b-a4b-it:free",
+                    "nvidia/nemotron-3.5-lightning:free",
                 ],
             }
         client: Any = ChatOpenAI(model=model_name, **kwargs)
