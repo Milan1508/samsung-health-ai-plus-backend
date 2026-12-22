@@ -62,9 +62,19 @@ def build_chat_llm(
     model_priority = [model_name]
     if is_openrouter:
         backups = (
-            ("z-ai/glm-5.3:free", "google/gemma-4-26b-a4b-it:free")
+            (
+                "z-ai/glm-5.3:free",
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "prime-intellect/intellect-4:free",
+                "google/gemma-4-26b-a4b-it:free",
+            )
             if tier == "reasoning"
-            else ("google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-lightning:free")
+            else (
+                "nvidia/nemotron-3.5-lightning:free",
+                "z-ai/glm-5.3:free",
+                "recursive/flint-v1.1:free",
+                "google/gemma-4-31b-it:free",
+            )
         )
         for fallback_model in backups:
             if fallback_model not in model_priority:
