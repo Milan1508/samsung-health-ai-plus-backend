@@ -181,8 +181,9 @@ class MultiAgentHealthCoach:
         )
         retrieved_refs = [f"[{c['source_file']}#{c['section_header']}]\n{c['text']}" for c in state["rag_citations"]]
 
-        llm, model_name = build_chat_llm(tier="reasoning", temperature=0.2)
-        planner = llm.with_structured_output(DailyScheduleResponse, include_raw=True)
+        planner, model_name = build_chat_llm(
+            tier="reasoning", temperature=0.2, structured_schema=DailyScheduleResponse
+        )
         system_prompt = (
             "You are the Lead Health Orchestrator generating a personalized, time-blocked next-day chronobiological plan in IST. "
             "Use ONLY exact numbers from the deterministic readiness and MCP telemetry payload; never invent biometrics or "

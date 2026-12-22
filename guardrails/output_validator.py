@@ -17,18 +17,34 @@ from pydantic import BaseModel, Field
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-def build_chat_llm(tier: str = "fast", temperature: float = 0.0) -> Tuple[ChatOpenAI, str]:
-    """Build an OpenAI/OpenRouter ChatOpenAI client cleanly without silent fallbacks."""
+def _get_configured_api_keys() -> List[str]:
+    """Return up to 3 distinct configured LLM API keys in priority order."""
+    candidates = [
+        os.environ.get("OPENROUTER_API_KEY", "").strip() or os.environ.get("OPENAI_API_KEY", "").strip(),
+        os.environ.get("OPENROUTER_API_KEY_2", "").strip() or os.environ.get("OPENAI_API_KEY_2", "").strip(),
+        os.environ.get("OPENROUTER_API_KEY_3", "").strip() or os.environ.get("OPENAI_API_KEY_3", "").strip(),
+    ]
+    seen: List[str] = []
+    for key in candidates:
+        if key and key != "your_openai_api_key_here" and key not in seen:
+            seen.append(key)
+    return seen
+
+
+def build_chat_llm(
+    tier: str = "fast",
+    temperature: float = 0.0,
+    tools: Optional[List[Any]] = None,
+    structured_schema: Optional[Any] = None,
+) -> Tuple[Any, str]:
+    """Build an OpenAI/OpenRouter ChatOpenAI runnable with automatic multi-key fallback (up to 3 keys)."""
     load_dotenv(PROJECT_ROOT / ".env", override=False)
-    api_key = (
-        os.environ.get("OPENROUTER_API_KEY", "").strip()
-        or os.environ.get("OPENAI_API_KEY", "").strip()
-    )
-    if not api_key or api_key == "your_openai_api_key_here":
+    api_keys = _get_configured_api_keys()
+    if not api_keys:
         raise RuntimeError("OPENAI_API_KEY / OPENROUTER_API_KEY is missing or unset in environment/.env.")
 
     base_url = os.environ.get("OPENAI_BASE_URL", "").strip() or None
-    is_openrouter = (base_url is not None and "openrouter.ai" in base_url) or api_key.startswith("sk-or-")
+    is_openrouter = (base_url is not None and "openrouter.ai" in base_url) or api_keys[0].startswith("sk-or-")
     if is_openrouter and not base_url:
         base_url = "https://openrouter.ai/api/v1"
 
@@ -38,29 +54,39 @@ def build_chat_llm(tier: str = "fast", temperature: float = 0.0) -> Tuple[ChatOp
     if is_openrouter and "/" not in model_name:
         model_name = "baidu/ernie-5.5-flash-preview:free"
 
-    kwargs: Dict[str, Any] = {
-        "api_key": api_key,
-        "temperature": temperature,
-        "max_tokens": 3000 if tier == "reasoning" else 1500,
-        "timeout": 45,
-        "max_retries": 3,
-    }
-    if base_url:
-        kwargs["base_url"] = base_url
-    if is_openrouter:
-        kwargs["default_headers"] = {
-            "HTTP-Referer": "http://localhost:8000",
-            "X-Title": "Samsung Health AI Plus",
+    clients: List[Any] = []
+    for api_key in api_keys:
+        kwargs: Dict[str, Any] = {
+            "api_key": api_key,
+            "temperature": temperature,
+            "max_tokens": 3000 if tier == "reasoning" else 1500,
+            "timeout": 20 if is_openrouter else 45,
+            "max_retries": 1 if len(api_keys) > 1 else 2,
         }
-        kwargs["extra_body"] = {
-            "reasoning": {"enabled": False},
-            "models": [
-                model_name,
-                "particle-ai/particle-1:free",
-                "openrouter/free",
-            ],
-        }
-    return ChatOpenAI(model=model_name, **kwargs), model_name
+        if base_url:
+            kwargs["base_url"] = base_url
+        if is_openrouter:
+            kwargs["default_headers"] = {
+                "HTTP-Referer": "http://localhost:8000",
+                "X-Title": "Samsung Health AI Plus",
+            }
+            kwargs["extra_body"] = {
+                "reasoning": {"enabled": False},
+                "models": [
+                    model_name,
+                    "particle-ai/particle-1:free",
+                    "openrouter/free",
+                ],
+            }
+        client: Any = ChatOpenAI(model=model_name, **kwargs)
+        if tools:
+            client = client.bind_tools(tools)
+        elif structured_schema is not None:
+            client = client.with_structured_output(structured_schema, include_raw=True)
+        clients.append(client)
+
+    runnable = clients[0].with_fallbacks(clients[1:]) if len(clients) > 1 else clients[0]
+    return runnable, model_name
 
 
 class GroundingCheck(BaseModel):
@@ -142,8 +168,7 @@ class OutputValidator:
         user_input: Optional[str] = None,
     ) -> Tuple[GroundingCheck, int, int]:
         """Run a lightweight FAST_MODEL grounding audit against MCP telemetry and RAG sources."""
-        llm, _ = build_chat_llm(tier="fast", temperature=0.0)
-        auditor = llm.with_structured_output(GroundingCheck, include_raw=True)
+        auditor, _ = build_chat_llm(tier="fast", temperature=0.0, structured_schema=GroundingCheck)
         system_prompt = (
             "You are a strict clinical grounding auditor for wearable wellness outputs. "
             "Verify that numeric metrics in the answer align with the provided telemetry context, "

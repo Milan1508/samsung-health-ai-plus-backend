@@ -169,8 +169,9 @@ class ProactiveSentinelAgent:
         rag_block = "\n\n".join(f"[{c.source_file}#{c.section_header}]\n{c.text}" for c in rag_chunks)
         retrieved_refs = [f"{c.source_file}#{c.section_header}" for c in rag_chunks]
 
-        llm, model_name = build_chat_llm(tier="fast", temperature=0.2)
-        structured_llm = llm.with_structured_output(SentinelInterventionResponse, include_raw=True)
+        structured_llm, model_name = build_chat_llm(
+            tier="fast", temperature=0.2, structured_schema=SentinelInterventionResponse
+        )
         system_prompt = (
             "You are the Samsung Health AI+ Wellness Sentinel. Respond empathetically and practically to the user's "
             "check-in reply. Tailor every recommendation specifically to what the user reported, their real IST telemetry, "

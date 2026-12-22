@@ -178,7 +178,10 @@ class BiometricAgentGraph:
         self.tools_by_name = {t.name: t for t in self.tools}
 
         self.fast_llm, self.fast_model_name = build_chat_llm(tier="fast", temperature=0.0)
-        self.reasoning_llm, self.reasoning_model_name = build_chat_llm(tier="reasoning", temperature=0.2)
+        self.fast_tools_llm, _ = build_chat_llm(tier="fast", temperature=0.0, tools=self.tools)
+        self.reasoning_tools_llm, self.reasoning_model_name = build_chat_llm(
+            tier="reasoning", temperature=0.2, tools=self.tools
+        )
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -258,9 +261,8 @@ class BiometricAgentGraph:
             "before answering. Report exact numbers and dates from tool outputs with inline [Metric: YYYY-MM-DD] tags. "
             "Keep the answer concise and never invent missing metrics."
         )
-        llm_tools = self.fast_llm.bind_tools(self.tools)
         answer, calls, in_tok, out_tok = _run_tool_loop(
-            llm_tools,
+            self.fast_tools_llm,
             [SystemMessage(content=system_prompt), HumanMessage(content=state["scrubbed_query"])],
             self.tools_by_name,
         )
@@ -289,9 +291,8 @@ class BiometricAgentGraph:
             f"4. Never diagnose diseases or prescribe medication.\n\n"
             f"Retrieved Evidence:\n{rag_block}"
         )
-        llm_tools = self.reasoning_llm.bind_tools(self.tools)
         answer, calls, in_tok, out_tok = _run_tool_loop(
-            llm_tools,
+            self.reasoning_tools_llm,
             [SystemMessage(content=system_prompt), HumanMessage(content=state["scrubbed_query"])],
             self.tools_by_name,
         )
