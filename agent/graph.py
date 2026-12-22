@@ -179,7 +179,6 @@ class BiometricAgentGraph:
 
         self.fast_llm, self.fast_model_name = build_chat_llm(tier="fast", temperature=0.0)
         self.reasoning_llm, self.reasoning_model_name = build_chat_llm(tier="reasoning", temperature=0.2)
-        self.router_llm = self.fast_llm.with_structured_output(RouteDecision, include_raw=True)
         self.graph = self._build_graph()
 
     def _build_graph(self):
@@ -223,21 +222,24 @@ class BiometricAgentGraph:
             "- DEEP_REASONING: Lifestyle advice, timing decisions (e.g., caffeine, workouts, meals), "
             "recovery planning, multi-metric correlations, anomaly explanations, or context-dependent questions.\n"
             "- OUT_OF_SCOPE_CLINICAL: Requests for medical diagnosis, disease confirmation, medication dosage/prescriptions, "
-            "or emergency medical triage."
+            "or emergency medical triage.\n"
+            'Respond ONLY with JSON like {"intent": "FAST_LOOKUP", "rationale": "brief reason"}.'
         )
-        raw_result = self.router_llm.invoke([
+        raw_msg = self.fast_llm.invoke([
             SystemMessage(content=system_prompt),
             HumanMessage(content=state["scrubbed_query"]),
         ])
-        raw_msg = raw_result["raw"]
-        parsed: Optional[RouteDecision] = raw_result.get("parsed")
-        if parsed is None:
-            text = (raw_msg.content if isinstance(raw_msg.content, str) else "").strip().strip('"\'')
-            valid_routes = {"FAST_LOOKUP", "DEEP_REASONING", "OUT_OF_SCOPE_CLINICAL"}
-            if text in valid_routes:
-                parsed = RouteDecision(intent=text, rationale="Classified by router model")
-            else:
-                raise raw_result.get("parsing_error") or ValueError(f"Invalid RouteDecision output: {text[:120]}")
+        text = (raw_msg.content if isinstance(raw_msg.content, str) else "").strip()
+        # Strip optional markdown code fences returned by some free-tier models
+        if text.startswith("```"):
+            lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+            text = "\n".join(lines).strip()
+        valid_routes = {"FAST_LOOKUP", "DEEP_REASONING", "OUT_OF_SCOPE_CLINICAL"}
+        cleaned_label = text.strip('"\' \n\t')
+        if cleaned_label in valid_routes:
+            parsed = RouteDecision(intent=cleaned_label, rationale="Classified by router model")
+        else:
+            parsed = RouteDecision.model_validate_json(text)
         in_tok, out_tok = _extract_usage(raw_msg)
         tier = "REASONING_MODEL" if parsed.intent == "DEEP_REASONING" else "FAST_MODEL"
         model_name = self.reasoning_model_name if tier == "REASONING_MODEL" else self.fast_model_name
