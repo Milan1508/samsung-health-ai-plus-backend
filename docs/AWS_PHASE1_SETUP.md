@@ -24,7 +24,7 @@ AWS budget alerts notify you by email when estimated spend approaches a threshol
 3. Add a trust condition locking deployment strictly to your backend repository's `main` branch:
    - **Key:** `token.actions.githubusercontent.com:sub`
    - **Condition:** `StringEquals`
-   - **Value:** `repo:Milan1508/Samsung_Health_AI_Plua_POC:ref:refs/heads/main` *(update this if you rename the repo!)*.
+   - **Value:** `repo:Milan1508/samsung-health-ai-plus-backend:ref:refs/heads/main` *(update this if you rename the repo!)*.
 4. Attach scoped permissions needed for SAM deployment (`CloudFormation`, `DynamoDB`, `S3`, `Lambda`, `APIGateway`, `Cognito`, `IAM` pass/role creation for this stack—or `PowerUserAccess` + `IAMFullAccess` during initial setup, then tighten).
 5. Name the role **`github-actions-samsung-health-backend`** and copy its **Role ARN**.
 
