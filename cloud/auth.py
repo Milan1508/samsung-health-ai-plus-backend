@@ -22,7 +22,9 @@ def get_auth_mode() -> str:
 
 
 def extract_cognito_sub(request: Request) -> Optional[str]:
-    """Read verified Cognito 'sub' injected by API Gateway HTTP API JWT authorizer."""
+    """Read verified Cognito 'sub' injected by API Gateway HTTP API JWT authorizer,
+    or verify a Bearer Cognito AccessToken directly via cognito-idp:GetUser
+    when invoked via Lambda Function URL (no API Gateway authorizer)."""
     aws_event = request.scope.get("aws.event") or {}
     req_ctx = aws_event.get("requestContext") or {}
     authorizer = req_ctx.get("authorizer") or {}
@@ -31,7 +33,26 @@ def extract_cognito_sub(request: Request) -> Optional[str]:
     jwt_block = authorizer.get("jwt") or {}
     claims = jwt_block.get("claims") or authorizer.get("claims") or {}
     sub = str(claims.get("sub") or "").strip()
-    return sub or None
+    if sub:
+        return sub
+
+    # Lambda Function URL fallback: cryptographically verify Bearer AccessToken via AWS Cognito
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if token and os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+            try:
+                import boto3
+
+                region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ap-south-1"
+                resp = boto3.client("cognito-idp", region_name=region).get_user(AccessToken=token)
+                for attr in resp.get("UserAttributes", []):
+                    if attr.get("Name") == "sub":
+                        verified_sub = str(attr.get("Value") or "").strip()
+                        return verified_sub or None
+            except Exception:
+                return None
+    return None
 
 
 def require_authenticated_user(request: Request) -> str:

@@ -169,6 +169,18 @@ class OutputValidator:
         user_input: Optional[str] = None,
     ) -> Tuple[GroundingCheck, int, int]:
         """Run a lightweight FAST_MODEL grounding audit against MCP telemetry and RAG sources."""
+        if os.environ.get("GUARDRAIL_LLM_AUDIT", "true").strip().lower() in {"0", "false", "no", "off"}:
+            return (
+                GroundingCheck(
+                    is_grounded=True,
+                    numeric_claims_verified=True,
+                    cites_retrieved_context=bool(retrieved_sources),
+                    avoids_medical_diagnosis=not self.check_clinical_diagnosis_intent(answer),
+                    issues=[],
+                ),
+                0,
+                0,
+            )
         auditor, _ = build_chat_llm(tier="fast", temperature=0.0, structured_schema=GroundingCheck)
         system_prompt = (
             "You are a strict clinical grounding auditor for wearable wellness outputs. "

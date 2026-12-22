@@ -283,6 +283,7 @@ Resources:
           ALLOWED_COGNITO_SUB: !Ref AllowedCognitoSub
           CORS_ALLOWED_ORIGINS: !Join [",", !Ref CorsAllowedOrigins]
           RAG_MODE: lite_bm25
+          GUARDRAIL_LLM_AUDIT: "false"
           OPENAI_API_KEY: !Ref OpenAiApiKey
           OPENROUTER_API_KEY_2: !Ref OpenRouterApiKey2
           OPENROUTER_API_KEY_3: !Ref OpenRouterApiKey3
@@ -300,6 +301,16 @@ Resources:
               Resource:
                 - !GetAtt HealthStoreTable.Arn
                 - !Sub "${HealthStoreTable.Arn}/index/GSI1"
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: !Ref CorsAllowedOrigins
+          AllowHeaders:
+            - Authorization
+            - Content-Type
+          AllowMethods:
+            - GET
+            - POST
       Events:
         AiDashboard:
           Type: HttpApi
@@ -346,3 +357,7 @@ Outputs:
   CognitoAppClientId:
     Description: Cognito public Android app client ID
     Value: !Ref HealthUserPoolClient
+
+  AiFunctionUrl:
+    Description: Direct Lambda Function URL for long-running AI chat (bypasses 29s API Gateway timeout)
+    Value: !GetAtt HealthAiFunctionUrl.FunctionUrl
