@@ -237,10 +237,11 @@ class BiometricAgentGraph:
     def route_query_node(self, state: GraphExecutionState) -> Dict[str, Any]:
         system_prompt = (
             "Classify the user's wearable health query into exactly one route:\n"
-            "- FAST_LOOKUP: Direct factual metric lookups or simple recent trend checks "
-            "(sleep hours/timing/score, HRV, resting HR, steps, calories, workouts, VO2 max, stress, respiratory rate, SpO2, Energy Score, goals).\n"
-            "- DEEP_REASONING: Lifestyle advice, timing decisions (e.g., caffeine, workouts, meals), "
-            "recovery planning, multi-metric correlations, anomaly explanations, or context-dependent questions.\n"
+            "- FAST_LOOKUP: ONLY pure factual number lookups or simple recent trend summaries "
+            "(e.g., 'what was my sleep score?', 'steps yesterday', 'HRV trend last 7 days', 'recent workouts').\n"
+            "- DEEP_REASONING: ANY question involving advice, timing, cutoffs, caffeine, bedtime wind-down, "
+            "workout readiness ('can I push hard?'), meal timing, 7-day plans, multi-metric correlations, "
+            "explanations, or 'why' questions.\n"
             "- OUT_OF_SCOPE_CLINICAL: Requests for medical diagnosis, disease confirmation, medication dosage/prescriptions, "
             "or emergency medical triage.\n"
             'Respond ONLY with JSON like {"intent": "FAST_LOOKUP", "rationale": "brief reason"}.'
@@ -312,7 +313,8 @@ class BiometricAgentGraph:
             f"stress/respiratory/cardio, anomalies, and recent user context) to ground your reasoning in the user's real IST metrics and goals.\n"
             f"2. Factor in the current local time when answering time-sensitive questions (e.g., caffeine cutoffs, workouts, meals).\n"
             f"3. Cite biometrics inline as [Metric: YYYY-MM-DD] and knowledge excerpts as [Source: filename].\n"
-            f"4. Never diagnose diseases or prescribe medication.\n\n"
+            f"4. Verify ALL time arithmetic explicitly step-by-step (e.g., bedtime 22:30 minus 10h = 12:30 IST; minus 6h = 16:30 IST; NEVER confuse 1h before bedtime with 6h or 10h before bedtime).\n"
+            f"5. Never contradict yourself or invent missing metrics, and never diagnose diseases or prescribe medication.\n\n"
             f"Retrieved Evidence:\n{rag_block}"
         )
         answer, calls, in_tok, out_tok = _run_tool_loop(
