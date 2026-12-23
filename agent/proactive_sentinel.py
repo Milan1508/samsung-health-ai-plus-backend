@@ -62,10 +62,10 @@ class ProactiveSentinelAgent:
         if not latest:
             raise RuntimeError("No rows found in daily_biometrics to evaluate sentinel status.")
 
-        total_sleep_h = round(latest["total_sleep_min"] / 60.0, 2)
-        deep_sleep_m = float(latest["deep_sleep_min"])
-        hrv = float(latest["hrv_rmssd_ms"])
-        rhr = float(latest["resting_hr_bpm"])
+        total_sleep_h = round(float(latest.get("total_sleep_min") or 0.0) / 60.0, 2)
+        deep_sleep_m = float(latest.get("deep_sleep_min") or 0.0)
+        hrv = float(latest.get("hrv_rmssd_ms") or 0.0)
+        rhr = float(latest.get("resting_hr_bpm") or 0.0)
         stress_avg = float(latest.get("stress_avg") or 0.0)
         alerted_stress = int(latest.get("alerted_stress_count") or 0)
         resp_rate = float(latest.get("respiratory_rate_avg") or 0.0)
@@ -81,9 +81,9 @@ class ProactiveSentinelAgent:
         if recent_memories:
             memory_context = f" (Following up on your recent note: '{recent_memories[0].get('context_summary', '')}')"
 
-        is_sleep_deprived = total_sleep_h < 6.0
-        is_hrv_suppressed = hrv < 60.0
-        is_rhr_elevated = rhr > 65.0
+        is_sleep_deprived = total_sleep_h > 0 and total_sleep_h < 6.0
+        is_hrv_suppressed = hrv > 0 and hrv < 60.0
+        is_rhr_elevated = rhr > 0 and rhr > 65.0
         is_high_stress = stress_avg >= 65.0 or alerted_stress >= 2
 
         if is_sleep_deprived or is_hrv_suppressed or is_rhr_elevated or is_high_stress:
