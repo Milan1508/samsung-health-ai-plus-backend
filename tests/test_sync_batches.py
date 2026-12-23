@@ -217,3 +217,45 @@ def test_sync_sleep_energy_steps_roll_up_to_daily(monkeypatch: pytest.MonkeyPatc
     assert ready_resp.records[-1].step_count == 3240.0
     assert ready_resp.records[-1].active_calories == 185.5
     assert ready_resp.records[-1].spo2_avg == 96.0
+
+
+def test_sync_hrv_and_rhr_rollup_with_heart_rate_fallback(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AUTH_MODE", "cognito")
+    monkeypatch.setenv("ALLOWED_COGNITO_SUB", "sub-milan-1")
+    fake_table = FakeDynamoDBTable()
+    ddb_repo = DynamoDBHealthRepository(
+        table_name="HealthStore", user_id="sub-milan-1", table=fake_table, sleep_fn=lambda _: None
+    )
+    monkeypatch.setattr(api_module, "get_health_repository", lambda user_id=None: ddb_repo)
+    client = _make_auth_client("sub-milan-1")
+
+    def post(dtype: str, items: list):
+        return client.post("/api/v1/sync/batches", json={
+            "sync_run_id": "run-h1", "batch_id": f"b-{dtype}", "data_type": dtype,
+            "window_start_utc": "2026-12-23T00:00:00Z", "window_end_utc": "2026-12-23T06:00:00Z",
+            "items": items,
+        })
+
+    # 1. HEART_RATE fallback derives resting_hr_bpm when official RHR is missing
+    assert post("HEART_RATE", [
+        {"operation": "UPSERT", "source_data_type": "HEART_RATE", "source_record_id": f"hr-{i}",
+         "change_time_utc": "2026-12-23T04:00:00Z", "event_time_utc": "2026-12-23T02:00:00Z",
+         "date_ist": "2026-12-23", "payload": {"heart_rate_bpm": bpm}}
+        for i, bpm in enumerate([48.0, 50.0, 55.0, 62.0, 74.0])
+    ]).status_code == 200
+    assert ddb_repo.get_hrv_trend(days=1).records[-1].resting_hr_bpm == 48.0
+
+    # 2. Health Connect HRV & RESTING_HEART_RATE override cleanly
+    assert post("HRV", [
+        {"operation": "UPSERT", "source_data_type": "HRV", "source_record_id": "hrv-1",
+         "change_time_utc": "2026-12-23T04:00:00Z", "event_time_utc": "2026-12-23T02:00:00Z",
+         "date_ist": "2026-12-23", "payload": {"hrv_rmssd_ms": 112.4}},
+    ]).status_code == 200
+    assert post("RESTING_HEART_RATE", [
+        {"operation": "UPSERT", "source_data_type": "RESTING_HEART_RATE", "source_record_id": "rhr-1",
+         "change_time_utc": "2026-12-23T04:00:00Z", "event_time_utc": "2026-12-23T02:00:00Z",
+         "date_ist": "2026-12-23", "payload": {"resting_hr_bpm": 51.0}},
+    ]).status_code == 200
+    latest = ddb_repo.get_hrv_trend(days=1).records[-1]
+    assert latest.hrv_rmssd_ms == 112.4
+    assert latest.resting_hr_bpm == 51.0

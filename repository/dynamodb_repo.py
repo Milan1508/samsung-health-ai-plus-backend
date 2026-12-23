@@ -724,6 +724,9 @@ class DynamoDBHealthRepository:
         updated_dates: set[str] = set()
         sleep_by_date: Dict[str, Dict[str, Any]] = {}
         daily_by_date: Dict[str, Dict[str, Any]] = {}
+        hr_samples_by_date: Dict[str, List[float]] = {}
+        hrv_samples_by_date: Dict[str, List[float]] = {}
+        rhr_official_by_date: Dict[str, List[float]] = {}
 
         for rec in records:
             p = rec.payload or {}
@@ -805,6 +808,44 @@ class DynamoDBHealthRepository:
                         "target_value": str(int(float(sg))),
                         "updated_at_ist": target_date,
                     })
+            elif dtype == "HEART_RATE":
+                for k in ("min_hr_bpm", "heart_rate_bpm"):
+                    raw_hr = p.get(k)
+                    if raw_hr is not None:
+                        val = float(raw_hr)
+                        if 30.0 <= val <= 110.0:
+                            hr_samples_by_date.setdefault(target_date, []).append(val)
+            elif dtype == "HRV":
+                raw_hrv = p.get("hrv_rmssd_ms")
+                if raw_hrv is not None:
+                    val = float(raw_hrv)
+                    if 5.0 <= val <= 300.0:
+                        hrv_samples_by_date.setdefault(target_date, []).append(val)
+            elif dtype == "RESTING_HEART_RATE":
+                raw_rhr = p.get("resting_hr_bpm")
+                if raw_rhr is not None:
+                    val = float(raw_rhr)
+                    if 30.0 <= val <= 110.0:
+                        rhr_official_by_date.setdefault(target_date, []).append(val)
+
+        # Roll up Health Connect HRV (mean RMSSD) & official RHR first
+        for dt, vals in hrv_samples_by_date.items():
+            daily_by_date.setdefault(dt, {})["hrv_rmssd_ms"] = round(sum(vals) / len(vals), 1)
+        for dt, vals in rhr_official_by_date.items():
+            daily_by_date.setdefault(dt, {})["resting_hr_bpm"] = round(sum(vals) / len(vals), 1)
+
+        # Derive resting HR from lowest 20% of synced HEART_RATE readings ONLY if official RHR is missing
+        for dt, samples in hr_samples_by_date.items():
+            if dt in rhr_official_by_date or not samples:
+                continue
+            existing_raw = self.table.get_item(Key={"PK": self.pk, "SK": f"DAILY#{dt}"}).get("Item")
+            existing = _from_dynamodb(existing_raw) if existing_raw else {}
+            if float(existing.get("resting_hr_bpm") or 0.0) > 0:
+                continue
+            ordered = sorted(samples)
+            take = max(1, len(ordered) // 5)
+            rhr_est = round(sum(ordered[:take]) / take, 1)
+            daily_by_date.setdefault(dt, {})["resting_hr_bpm"] = rhr_est
 
         for dt, upd in daily_by_date.items():
             if upd:
@@ -820,7 +861,7 @@ class DynamoDBHealthRepository:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
         collected: List[NormalizedHealthRecord] = []
         counts: Dict[str, int] = {}
-        for dtype in ("SLEEP", "ENERGY_SCORE", "BLOOD_OXYGEN", "STEPS", "ACTIVITY_SUMMARY", "SLEEP_GOAL", "STEPS_GOAL"):
+        for dtype in ("SLEEP", "ENERGY_SCORE", "BLOOD_OXYGEN", "HEART_RATE", "HRV", "RESTING_HEART_RATE", "STEPS", "ACTIVITY_SUMMARY", "SLEEP_GOAL", "STEPS_GOAL"):
             rows = self._query_items(
                 Key("GSI1PK").eq(f"{self.pk}#TYPE#{dtype}"),
                 index_name="GSI1",
