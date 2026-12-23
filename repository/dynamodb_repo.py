@@ -703,3 +703,141 @@ class DynamoDBHealthRepository:
             "payload": insight,
         }
         self.table.put_item(Item=_to_dynamodb(item))
+
+    def merge_daily_projection(self, sk_prefix: str, date_key: str, date_value: str, updates: Dict[str, Any]) -> None:
+        """Non-destructively merge synced SDK fields into DAILY# / DAILY_SLEEP# / DAILY_CARDIO#."""
+        if not updates or not date_value:
+            return
+        sk = f"{sk_prefix}{date_value}"
+        existing_raw = self.table.get_item(Key={"PK": self.pk, "SK": sk}).get("Item")
+        item: Dict[str, Any] = _from_dynamodb(existing_raw) if existing_raw else {}
+        item["PK"] = self.pk
+        item["SK"] = sk
+        item[date_key] = date_value
+        for k, v in updates.items():
+            if v is not None:
+                item[k] = v
+        self.table.put_item(Item=_to_dynamodb(item))
+
+    def apply_sync_records_to_daily(self, records: List[NormalizedHealthRecord]) -> Dict[str, int]:
+        """Roll up incremental SDK source records into DAILY# / DAILY_SLEEP# projections."""
+        updated_dates: set[str] = set()
+        sleep_by_date: Dict[str, Dict[str, Any]] = {}
+        daily_by_date: Dict[str, Dict[str, Any]] = {}
+
+        for rec in records:
+            p = rec.payload or {}
+            dtype = rec.source_data_type
+            # Sleep belongs to the morning wake date (end_time_ist / waketime_ist) when available
+            target_date = rec.date_ist
+            if dtype == "SLEEP":
+                wake_str = str(p.get("waketime_ist") or p.get("end_time_ist") or "")
+                if len(wake_str) >= 10:
+                    target_date = wake_str[:10]
+            if not target_date:
+                continue
+
+            d_upd = daily_by_date.setdefault(target_date, {})
+            if dtype == "SLEEP":
+                dur = float(p.get("duration_min") or 0.0)
+                score = float(p.get("sleep_score") or 0.0)
+                deep = float(p.get("deep_sleep_min") or 0.0)
+                rem = float(p.get("rem_sleep_min") or 0.0)
+                light = float(p.get("light_sleep_min") or 0.0)
+                awake = float(p.get("awake_min") or 0.0)
+                if dur > 0:
+                    d_upd["total_sleep_min"] = max(float(d_upd.get("total_sleep_min") or 0.0), dur)
+                if score > 0:
+                    d_upd["sleep_score"] = score
+                if deep > 0:
+                    d_upd["deep_sleep_min"] = deep
+                if rem > 0:
+                    d_upd["rem_sleep_min"] = rem
+                if light > 0:
+                    d_upd["light_sleep_min"] = light
+                if awake > 0:
+                    d_upd["awake_sleep_min"] = awake
+                s_upd = sleep_by_date.setdefault(target_date, {})
+                if dur > 0:
+                    s_upd["total_sleep_min"] = max(float(s_upd.get("total_sleep_min") or 0.0), dur)
+                if score > 0:
+                    s_upd["sleep_score"] = score
+                if deep > 0:
+                    s_upd["deep_min"] = deep
+                if rem > 0:
+                    s_upd["rem_min"] = rem
+                if light > 0:
+                    s_upd["light_min"] = light
+                if awake > 0:
+                    s_upd["awake_min"] = awake
+                if p.get("bedtime_ist"):
+                    s_upd["bedtime_ist"] = str(p["bedtime_ist"])
+                if p.get("waketime_ist"):
+                    s_upd["waketime_ist"] = str(p["waketime_ist"])
+            elif dtype == "ENERGY_SCORE":
+                val = float(p.get("energy_score") or 0.0)
+                if val > 0:
+                    d_upd["energy_score"] = val
+            elif dtype == "BLOOD_OXYGEN":
+                val = float(p.get("spo2_avg") or 0.0)
+                if val > 0:
+                    d_upd["spo2_avg"] = val
+            elif dtype == "STEPS":
+                val = float(p.get("step_count") or 0.0)
+                if val >= 0:
+                    d_upd["step_count"] = val
+            elif dtype == "ACTIVITY_SUMMARY":
+                val = float(p.get("active_calories") or 0.0)
+                if val >= 0:
+                    d_upd["active_calories"] = val
+            elif dtype == "SLEEP_GOAL":
+                bed = str(p.get("bed_time") or "")
+                wake = str(p.get("wake_up_time") or "")
+                if bed or wake:
+                    self.merge_daily_projection("GOAL#", "goal_type", "sleep_target", {
+                        "target_value": f"{bed} - {wake}".strip(" -"),
+                        "updated_at_ist": target_date,
+                    })
+            elif dtype == "STEPS_GOAL":
+                sg = p.get("step_goal")
+                if sg is not None and float(sg) > 0:
+                    self.merge_daily_projection("GOAL#", "goal_type", "steps_target", {
+                        "target_value": str(int(float(sg))),
+                        "updated_at_ist": target_date,
+                    })
+
+        for dt, upd in daily_by_date.items():
+            if upd:
+                self.merge_daily_projection("DAILY#", "date", dt, upd)
+                updated_dates.add(dt)
+        for dt, upd in sleep_by_date.items():
+            if upd:
+                self.merge_daily_projection("DAILY_SLEEP#", "date_ist", dt, upd)
+        return {"daily_updated": len(updated_dates), "sleep_updated": len(sleep_by_date)}
+
+    def rebuild_daily_from_source_records(self, days: int = 7) -> Dict[str, Any]:
+        """Re-project recent RECORD#<TYPE>#* items already stored in DynamoDB into DAILY# / DAILY_SLEEP#."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        collected: List[NormalizedHealthRecord] = []
+        counts: Dict[str, int] = {}
+        for dtype in ("SLEEP", "ENERGY_SCORE", "BLOOD_OXYGEN", "STEPS", "ACTIVITY_SUMMARY", "SLEEP_GOAL", "STEPS_GOAL"):
+            rows = self._query_items(
+                Key("GSI1PK").eq(f"{self.pk}#TYPE#{dtype}"),
+                index_name="GSI1",
+                scan_forward=False,
+            )
+            recent = [r for r in rows if str(r.get("date_ist") or "") >= cutoff]
+            counts[dtype] = len(recent)
+            for r in recent:
+                collected.append(NormalizedHealthRecord(
+                    source_system=r.get("source_system") or "SAMSUNG_HEALTH_DATA_SDK",
+                    source_data_type=dtype,
+                    source_record_id=str(r["source_record_id"]),
+                    event_time_utc=str(r.get("event_time_utc") or ""),
+                    change_time_utc=str(r.get("change_time_utc") or ""),
+                    date_ist=str(r.get("date_ist") or ""),
+                    source_device_id=r.get("source_device_id"),
+                    payload=r.get("payload") or {},
+                ))
+        summary = self.apply_sync_records_to_daily(collected)
+        return {"scanned": counts, **summary}

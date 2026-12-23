@@ -173,3 +173,47 @@ def test_sync_exercise_merge_preserves_existing_nonzero_fields(monkeypatch: pyte
     assert saved["min_hr"] == 110.0
     assert saved["vo2_max"] == 46.8
     assert saved["recovery_hr_drop_1min"] == 29.0
+
+
+def test_sync_sleep_energy_steps_roll_up_to_daily(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AUTH_MODE", "cognito")
+    monkeypatch.setenv("ALLOWED_COGNITO_SUB", "sub-milan-1")
+    fake_table = FakeDynamoDBTable()
+    ddb_repo = DynamoDBHealthRepository(
+        table_name="HealthStore", user_id="sub-milan-1", table=fake_table, sleep_fn=lambda _: None
+    )
+    monkeypatch.setattr(api_module, "get_health_repository", lambda user_id=None: ddb_repo)
+    client = _make_auth_client("sub-milan-1")
+
+    def post(dtype: str, rid: str, date_ist: str, payload: Dict[str, Any]):
+        return client.post("/api/v1/sync/batches", json={
+            "sync_run_id": "run-r1", "batch_id": f"b-{dtype}", "data_type": dtype,
+            "window_start_utc": "2026-12-22T18:00:00Z", "window_end_utc": "2026-12-23T04:00:00Z",
+            "items": [{
+                "operation": "UPSERT", "source_data_type": dtype, "source_record_id": rid,
+                "change_time_utc": "2026-12-23T03:55:00Z", "event_time_utc": "2026-12-22T20:00:00Z",
+                "date_ist": date_ist, "payload": payload,
+            }],
+        })
+
+    assert post("SLEEP", "sl-1", "2026-12-22", {
+        "duration_min": 465.0, "sleep_score": 84.0, "deep_sleep_min": 92.0,
+        "rem_sleep_min": 105.0, "bedtime_ist": "2026-12-22 23:45:00", "waketime_ist": "2026-12-23 07:30:00",
+    }).status_code == 200
+    assert post("ENERGY_SCORE", "en-1", "2026-12-23", {"energy_score": 89.0}).status_code == 200
+    assert post("STEPS", "STEPS#2026-12-23", "2026-12-23", {"step_count": 3240}).status_code == 200
+    assert post("ACTIVITY_SUMMARY", "ACTIVITY_SUMMARY#2026-12-23", "2026-12-23", {"active_calories": 185.5}).status_code == 200
+    assert post("BLOOD_OXYGEN", "bo-1", "2026-12-23", {"spo2_avg": 96.0}).status_code == 200
+
+    sleep_resp = ddb_repo.get_sleep_summary(days=3)
+    assert sleep_resp.records[-1].date == "2026-12-23"
+    assert sleep_resp.records[-1].total_sleep_hours == 7.75
+    assert sleep_resp.records[-1].deep_sleep_min == 92.0
+    assert sleep_resp.records[-1].sleep_score == 84.0
+
+    ready_resp = ddb_repo.get_daily_readiness_snapshot(days=3)
+    assert ready_resp.records[-1].date == "2026-12-23"
+    assert ready_resp.records[-1].energy_score == 89.0
+    assert ready_resp.records[-1].step_count == 3240.0
+    assert ready_resp.records[-1].active_calories == 185.5
+    assert ready_resp.records[-1].spo2_avg == 96.0

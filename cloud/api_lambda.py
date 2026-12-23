@@ -295,6 +295,8 @@ def ingest_sync_batch(
             ))
 
     up_res = repo.upsert_source_records(upserts) if upserts else None
+    if upserts:
+        repo.apply_sync_records_to_daily(upserts)
     del_res = repo.delete_source_records(deletes) if deletes else None
     accepted = up_res.accepted_count if up_res else 0
     deleted = del_res.deleted_count if del_res else 0
@@ -317,6 +319,21 @@ def ingest_sync_batch(
         "rejected_count": 0,
         "committed": True,
     }
+
+
+@app.post("/api/v1/admin/rebuild-daily")
+def rebuild_daily_projections(
+    days: int = 7,
+    user_id: str = Depends(require_authenticated_user),
+):
+    """Backfill DAILY# / DAILY_SLEEP# projections from recently synced RECORD# items."""
+    repo = get_health_repository(user_id=user_id)
+    if not isinstance(repo, DynamoDBHealthRepository):
+        raise HTTPException(
+            status_code=400,
+            detail="Rebuild daily requires HEALTH_REPOSITORY=dynamodb.",
+        )
+    return repo.rebuild_daily_from_source_records(days=max(1, min(days, 30)))
 
 
 @app.get("/api/v1/sync/status")
